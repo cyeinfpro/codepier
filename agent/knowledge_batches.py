@@ -148,7 +148,20 @@ def load(engine, key, cursor, args, base):
     return state
 
 
-def save(engine, key, state, expected_cursor):
+def assert_recovery_available(db, key):
+    for table in ("knowledge_build_progress", "project_knowledge"):
+        if (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+            ).fetchone()
+            and db.execute(f"SELECT 1 FROM {table} WHERE map_key=?", (key,)).fetchone()
+        ):
+            raise DevError(
+                "KNOWLEDGE_CURSOR_CONFLICT", "当前目录已有地图或构建批次；本次未覆盖", 409
+            )
+
+
+def save(engine, key, state, expected_cursor, *, require_absent=False):
     from agent.project_knowledge import MAP_BYTES, encoded
 
     raw = encoded(state)
@@ -166,6 +179,14 @@ def save(engine, key, state, expected_cursor):
             )
             if updated.rowcount != 1:
                 raise DevError("KNOWLEDGE_CURSOR_CONFLICT", "另一批构建已更新进度", 409)
+        elif require_absent:
+            assert_recovery_available(db, key)
+            changed = db.execute(
+                "INSERT OR IGNORE INTO knowledge_build_progress VALUES (?,?,?,?)",
+                (key, cursor, raw, time.time()),
+            )
+            if changed.rowcount != 1:
+                raise DevError("KNOWLEDGE_CURSOR_CONFLICT", "当前目录已有构建批次；本次未覆盖", 409)
         else:
             db.execute(
                 "INSERT OR REPLACE INTO knowledge_build_progress VALUES (?,?,?,?)",

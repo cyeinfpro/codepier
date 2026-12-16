@@ -199,3 +199,18 @@ def test_loop_lag_monitor_records_scheduling_delay():
         lag = metrics.snapshot()['loop_lag_ms']
         assert lag['max'] >= 20
     asyncio.run(run())
+
+
+def test_receipt_metrics_keep_separate_bounded_process_local_stages():
+    from hub.delivery_metrics import DeliveryMetrics
+
+    metrics = DeliveryMetrics(sample_limit=2)
+    for queue in (42, 7, 3):
+        metrics.receipt("accepted", 1, queue, 4)
+    metrics.receipt("trace", 60, 60, 60)
+    data = metrics.snapshot()["receipt_stages_ms"]
+    assert set(data) == {"accepted"}
+    assert data["accepted"]["store_queue"]["count"] == 2
+    assert data["accepted"]["store_queue"]["p95"] == 7
+    assert data["accepted"]["unpack"]["p95"] == 1
+    assert data["accepted"]["store_run"]["p95"] == 4

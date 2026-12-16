@@ -41,6 +41,8 @@ def test_bridge_routes_every_request_to_selected_profile(profile, method):
     request = {'jsonrpc': '2.0', 'method': method}
     if method != 'notifications/initialized':
         request['id'] = 7
+    if method == 'tools/call':
+        request['params'] = {'name': 'read', 'arguments': {'project': 'fixture', 'path': 'README.md'}}
     result = ({'protocolVersion': '2025-11-25'} if method == 'initialize'
               else {'tools': []} if method == 'tools/list' else {})
 

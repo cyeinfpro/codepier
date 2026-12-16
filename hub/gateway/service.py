@@ -299,6 +299,49 @@ class Gateway:
         value["replayed"] = False
         return value
 
+    def _settle_unsuccessful_wait(self, identifier, dispatched, code):
+        with self.store.transaction():
+            self.store.execute(
+                """UPDATE gateway_calls SET state=?,error_code=?,updated=?
+                   WHERE id=? AND state='running'""",
+                ("unknown" if dispatched else "rejected", code, time.time(), identifier),
+            )
+            row = self.store.one("SELECT state FROM gateway_calls WHERE id=?", (identifier,))
+        return row["state"] if row else None
+
+    async def _after_call_exception(self, identifier, dispatched, exc, reauthenticate):
+        # Store may finish a commit just as the awaiting request cancels.
+        # Only this call's committed admission, never a cached result, is ours.
+        if identifier is None:
+            raise exc
+        if isinstance(exc, asyncio.CancelledError):
+            code = "GATEWAY_REQUEST_CANCELLED"
+        elif isinstance(exc, TimeoutError):
+            code = "GATEWAY_TIMEOUT"
+        elif isinstance(exc, DevError):
+            code = exc.code
+        else:
+            code = "GATEWAY_BACKEND_FAILURE"
+        final = await self.store.run(self._settle_unsuccessful_wait, identifier, dispatched, code)
+        if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+            raise exc
+        if final in {"completed", "tool_error"}:
+            # A committed result wins over a timeout at the await boundary,
+            # but only after refreshing the original caller's disclosure authority.
+            receipt = await run_db_read(
+                self.store, lambda: self.receipt(reauthenticate(), identifier)
+            )
+            if receipt["result"] is not None:
+                return self._with_receipt(receipt["result"], identifier)
+        message = exc.message if isinstance(exc, DevError) else "调用未得到可验证的结果；未自动重发"
+        raise DevError(
+            code,
+            message,
+            502,
+            call_id=identifier,
+            outcome="unknown" if dispatched else "not_sent",
+        ) from exc
+
     async def call(self, principal, name, arguments, reauthenticate, request_key=None):
         self.require_enabled()
         if name == catalog.STATUS_TOOL:
@@ -323,7 +366,7 @@ class Gateway:
             raise DevError("GATEWAY_BUSY", "调用容量已满；未发送操作", 429)
         self.inflight += 1
         session = None
-        identifier = None
+        identifier = admitted_id = None
         dispatched = False
         key = None
 
@@ -356,7 +399,7 @@ class Gateway:
                     )
                 return fresh
 
-        def admit():
+        def reserve():
             # Validation and authentication in one transaction before durable admission.
             with self.store.transaction():
                 current()
@@ -459,6 +502,13 @@ class Gateway:
                 )
                 return call_id, None
 
+        def admit():
+            nonlocal admitted_id
+            call_id, cached = reserve()
+            if cached is None:
+                admitted_id = call_id  # reserve() has exited its transaction.
+            return call_id, cached
+
         async def before_send():
             nonlocal dispatched
             # Called AFTER negotiation and bounded FIFO admission, before sending.
@@ -469,10 +519,13 @@ class Gateway:
             with self.store.transaction():
                 current()
                 state = "tool_error" if value.get("isError") else "completed"
-                self.store.db.execute(
-                    "UPDATE gateway_calls SET state=?,result=?,updated=? WHERE id=?",
+                changed = self.store.db.execute(
+                    """UPDATE gateway_calls SET state=?,result=?,updated=?
+                       WHERE id=? AND state='running'""",
                     (state, ciphertext, time.time(), identifier),
                 )
+                if changed.rowcount != 1:
+                    raise DevError("GATEWAY_ORIGINAL_CALL", "调用状态已变化，请按原编号核对", 409)
                 return self._with_receipt(value, identifier)
 
         try:
@@ -521,35 +574,7 @@ class Gateway:
                 )
                 return await self.store.run(complete, value, ciphertext)
         except BaseException as exc:
-            # An admission cancelled after committing may not return its ID. Such
-            # rows remain running until restart recovery, never eligible for replay.
-            if identifier is None:
-                raise
-            if isinstance(exc, asyncio.CancelledError):
-                code = "GATEWAY_REQUEST_CANCELLED"
-            elif isinstance(exc, TimeoutError):
-                code = "GATEWAY_TIMEOUT"
-            elif isinstance(exc, DevError):
-                code = exc.code
-            else:
-                code = "GATEWAY_BACKEND_FAILURE"
-            await self.store.run(
-                self.store.execute,
-                "UPDATE gateway_calls SET state=?,error_code=?,updated=? WHERE id=?",
-                ("unknown" if dispatched else "rejected", code, time.time(), identifier),
-            )
-            if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
-                raise
-            message = (
-                exc.message if isinstance(exc, DevError) else "调用未得到可验证的结果；未自动重发"
-            )
-            raise DevError(
-                code,
-                message,
-                502,
-                call_id=identifier,
-                outcome="unknown" if dispatched else "not_sent",
-            ) from exc
+            return await self._after_call_exception(admitted_id, dispatched, exc, reauthenticate)
         finally:
             self.inflight -= 1
             if session:

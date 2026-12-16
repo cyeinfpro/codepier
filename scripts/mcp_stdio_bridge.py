@@ -22,7 +22,7 @@ import httpx
 
 from shared.util import normalize_url, valid_json_value
 from shared.contracts import TOOLS
-from shared.mcp_protocol import is_modern, request_headers
+from shared.mcp_protocol import PREFIX, is_modern, request_headers
 from shared.unified_contracts import (
     ACTIONS as UNIFIED_ACTIONS,
     DEFAULT_WAIT_SECONDS,
@@ -33,6 +33,29 @@ from shared.unified_contracts import (
 MAX_LINE = 6 * 1024 * 1024
 VERSIONS = {"2025-03-26", "2025-06-18", "2025-11-25"}
 RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
+REPEATABLE_RPC = frozenset(
+    {
+        "initialize",
+        "ping",
+        "server/discover",
+        "tools/list",
+        "resources/list",
+        "resources/templates/list",
+        "resources/read",
+        "prompts/list",
+        "prompts/get",
+        "tasks/get",
+        "notifications/initialized",
+    }
+)
+READ_ONLY_TOOLS = frozenset({"read", "fs_read", "fs_read_many", "project_knowledge_query"})
+TASK_EXTENSION = "io.modelcontextprotocol/tasks"
+
+
+class UnconfirmedRequest(ValueError):
+    """The attempt may have committed and we cannot safely retry it."""
+
+
 # Derive capabilities from the same registry as Hub validation and MCP schemas.
 # Some Hub-local tools mutate progress, so local does NOT imply keyless/read-only.
 IDEMPOTENT_TOOLS = {
@@ -121,7 +144,18 @@ def validate_response(payload, request):
         if not isinstance(version, str) or version not in VERSIONS:
             raise ValueError("Invalid MCP protocol version")
     if is_modern(request) and result.get("resultType") != "complete":
-        raise ValueError("Invalid modern MCP CompleteResult")
+        metadata = request["params"].get("_meta", {})
+        caps = metadata.get(PREFIX + "clientCapabilities", {})
+        extensions = caps.get("extensions", {}) if isinstance(caps, dict) else {}
+        if (
+            request.get("method") != "tools/call"
+            or not isinstance(extensions, dict)
+            or TASK_EXTENSION not in extensions
+            or result.get("resultType") != "task"
+            or not isinstance(result.get("taskId"), str)
+            or re.fullmatch(r"[a-f0-9]{32}", result["taskId"]) is None
+        ):
+            raise ValueError("Invalid modern MCP result type")
     if request.get("method") == "server/discover":
         versions = result.get("supportedVersions")
         if (
@@ -206,6 +240,91 @@ def recovery_hint(profile, params, arguments):
     return "operations_list", None
 
 
+def _may_recover_retry(request):
+    method = request.get("method")
+    if method in REPEATABLE_RPC:
+        return True
+    if method != "tools/call":
+        return False
+    params = request.get("params", {})
+    name = params.get("name")
+    arguments = params.get("arguments", {})
+    metadata = params.get("_meta") or {}
+    options = arguments.get("options") or {}
+    key = arguments.get("idempotency_key")
+    if name in READ_ONLY_TOOLS and isinstance(options, dict) and not options.get("read_snapshot"):
+        return True
+    if isinstance(key, str) and 8 <= len(key) <= 128:
+        if name == "act":
+            return arguments.get("action") in UNIFIED_KEYED_ACTS
+        if name in IDEMPOTENT_TOOLS:
+            return True
+    # CodePier's Remote Gateway binds this explicit key, not arguments from
+    # arbitrary external schemas. Never invent a recovery contract for them.
+    gateway_key = metadata.get("codepier/idempotencyKey") if isinstance(metadata, dict) else None
+    return isinstance(gateway_key, str) and 8 <= len(gateway_key) <= 128
+
+
+def _stream_payload(response, request, *, deadline, clock, on_progress):
+    payload = []
+    size = 0
+    progress_token = request.get("params", {}).get("_meta", {}).get("progressToken")
+    for line in response.iter_lines():
+        if clock() >= deadline:
+            raise httpx.ReadTimeout("MCP response stream exceeded the request deadline")
+        if line.startswith("data:"):
+            data = line[5:].removeprefix(" ")
+            size += len(data.encode("utf-8"))
+            if size > MAX_LINE:
+                raise ValueError("MCP event exceeds the response budget")
+            payload.append(data)
+        elif not line and payload:
+            message = json.loads("\n".join(payload), parse_constant=reject_constant)
+            payload.clear()
+            size = 0
+            if isinstance(message, dict) and message.get("method") == "notifications/progress":
+                details = message.get("params")
+                if (
+                    on_progress is not None
+                    and progress_token is not None
+                    and isinstance(details, dict)
+                    and details.get("progressToken") == progress_token
+                    and "id" not in message
+                    and message.get("jsonrpc") == "2.0"
+                    and valid_json_value(message)
+                ):
+                    on_progress(message)
+                continue
+            return message
+    raise ValueError("Event stream ended without the original response")
+
+
+def _response_payload(response, wire, *, deadline, clock, on_progress):
+    if response.status_code in (202, 204) and "id" not in wire:
+        return None
+    if response.status_code in {400, 404} and "id" in wire:
+        try:
+            response.read()
+            failure = response.json(parse_constant=reject_constant)
+            validate_response(failure, wire)
+            if "error" in failure:
+                return failure
+        except (ValueError, RecursionError):
+            pass
+    response.raise_for_status()
+    if "id" not in wire:
+        return None
+    if response.headers.get("content-type", "").split(";")[0].strip() == "text/event-stream":
+        payload = _stream_payload(
+            response, wire, deadline=deadline, clock=clock, on_progress=on_progress
+        )
+    else:
+        response.read()
+        payload = response.json(parse_constant=reject_constant)
+    validate_response(payload, wire)
+    return payload
+
+
 def forward(
     client,
     base,
@@ -216,6 +335,7 @@ def forward(
     sleep=time.sleep,
     clock=time.monotonic,
     profile="core",
+    on_progress=None,
 ):
     """Retry only transport failures, never a tool's SHA/permission/test error.
 
@@ -235,7 +355,8 @@ def forward(
     if profile == "unified" and wait > 10:
         endpoint += "&stream=1"
     attempt_timeout = max(20, wait + 5)
-    deadline = clock() + max(retry_seconds, wait + 5)
+    deadline = clock() + (max(retry_seconds, wait + 5) if wait > 0 else retry_seconds)
+    retry_uncertain = _may_recover_retry(request)
     attempt = 0
     while True:
         attempt += 1
@@ -249,53 +370,27 @@ def forward(
             wire_headers.update(request_headers(wire))
         try:
             left = max(0.1, deadline - clock())
-            response = client.post(
+            with client.stream(
+                "POST",
                 endpoint,
                 headers=wire_headers,
                 json=wire,
                 timeout=httpx.Timeout(min(attempt_timeout, left), connect=min(4, left)),
-            )
-            if response.status_code in (202, 204) and "id" not in request:
-                return None
-            if response.status_code in {400, 404} and "id" in request:
-                try:
-                    protocol_error = response.json(parse_constant=reject_constant)
-                    validate_response(protocol_error, wire)
-                    if "error" in protocol_error:
-                        protocol_error["id"] = request["id"]
-                        return protocol_error
-                except (ValueError, RecursionError):
-                    pass
-            response.raise_for_status()
-            if "id" not in request:
-                return None
-            if (
-                response.headers.get("content-type", "").split(";")[0].strip()
-                == "text/event-stream"
-            ):
-                payload = None
-                for line in response.iter_lines():
-                    if line.startswith("data:"):
-                        message = json.loads(line[5:], parse_constant=reject_constant)
-                        if (
-                            isinstance(message, dict)
-                            and message.get("method") == "notifications/progress"
-                        ):
-                            continue
-                        if payload is not None:
-                            raise ValueError("Duplicate MCP response in event stream")
-                        payload = message
-                if payload is None:
-                    raise ValueError("Event stream ended without the original response")
-            else:
-                payload = response.json(parse_constant=reject_constant)
-            validate_response(payload, wire)
-            payload["id"] = request["id"]
-            return payload
+            ) as response:
+                payload = _response_payload(
+                    response, wire, deadline=deadline, clock=clock, on_progress=on_progress
+                )
+                if payload is not None:
+                    payload["id"] = request["id"]
+                return payload
         except (httpx.TransportError, httpx.HTTPStatusError, ValueError, RecursionError) as exc:
             status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
             if status is not None and status not in RETRY_STATUSES:
                 raise
+            if not retry_uncertain and not isinstance(
+                exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+            ):
+                raise UnconfirmedRequest("Outcome unknown; this request was not replayed") from exc
             remaining = deadline - clock()
             if remaining <= 0 or attempt >= 6:
                 raise
@@ -444,6 +539,10 @@ def handle_local_upload(client, base, request, headers, roots, retry_seconds):
     return {"jsonrpc": "2.0", "id": request.get("id"), "result": result}
 
 
+def _emit_message(message):
+    print(json.dumps(message, ensure_ascii=True), flush=True)
+
+
 def main():
     for suffix in ("HUB_URL", "TOKEN_FILE", "MCP_PROFILE", "RETRY_SECONDS"):
         new, old = "CODEPIER_" + suffix, "REMOTE_DEV_" + suffix
@@ -532,7 +631,13 @@ def main():
                     )
                 else:
                     payload = forward(
-                        client, base, request, headers, retry_seconds=retry_seconds, profile=profile
+                        client,
+                        base,
+                        request,
+                        headers,
+                        retry_seconds=retry_seconds,
+                        profile=profile,
+                        on_progress=_emit_message,
                     )
                 if payload is None:
                     continue
@@ -547,7 +652,7 @@ def main():
                     # A private stdio PAT is not an OAuth client; do not launch host OAuth.
                     payload["result"].get("_meta", {}).pop("mcp/www_authenticate", None)
                 if "id" in request:
-                    print(json.dumps(payload, ensure_ascii=True), flush=True)
+                    _emit_message(payload)
             except Exception as exc:
                 status = (
                     exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
@@ -560,6 +665,8 @@ def main():
                 message = (
                     "Hub authorization rejected; renew the bridge PAT"
                     if status in (401, 403)
+                    else "The upstream outcome is unknown; the bridge did not repeat this request."
+                    if isinstance(exc, UnconfirmedRequest)
                     else f"Transport retries exhausted. The request may already be saved. Recover via {recovery_tool} or resend the identical arguments with the SAME idempotency_key; never start another mutation/task with a new key."
                 )
                 print(f"Bridge failure: {type(exc).__name__}; HTTP={status}", file=sys.stderr)
@@ -569,7 +676,8 @@ def main():
                         -32000,
                         message,
                         {
-                            "retryable": status is None or status in RETRY_STATUSES,
+                            "retryable": not isinstance(exc, UnconfirmedRequest)
+                            and (status is None or status in RETRY_STATUSES),
                             "idempotency_key": key,
                             "next": recovery_tool,
                             **(

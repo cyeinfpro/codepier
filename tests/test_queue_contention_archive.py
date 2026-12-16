@@ -193,6 +193,9 @@ def test_baseline_keeps_window_cohorts_and_uses_first_same_attempt_evidence(tmp_
         event("read", "agent", 2, "accepted", now - 41, 3)
         # Out-of-order receipt arrival cannot replace Agent's sequence/elapsed.
         event("read", "agent", 3, "executing", now - 42, 63)
+        event("read", "agent", 4, "persisting", now - 39, 123)
+        event("read", "agent", 5, "result_ready", now - 31, 130)
+        store.execute("UPDATE operations SET accepted_at=? WHERE id='read'", (110,))
         operation("cancel", "write", "cancelled", now - 20, now - 19)
         event("cancel", "hub", 1, "hub_completed", now - 19, baseline_timeout=False)
         operation("timed-out", "exec", "failed", now - 18, now - 17)
@@ -214,6 +217,11 @@ def test_baseline_keeps_window_cohorts_and_uses_first_same_attempt_evidence(tmp_
     latencies = report["by_workload"]["short_read"]["success_latency_ms"]
     assert latencies["hub_first_dispatch"] == {"n": 1, "p50": 2000, "p95": 2000, "p99": 2000}
     assert latencies["agent_to_executing"]["p95"] == 60
+    assert latencies["hub_dispatch_to_acceptance"]["p95"] == 8000
+    assert latencies["agent_executing_to_persisting"]["p95"] == 60
+    assert latencies["agent_persisting_to_ready"]["p95"] == 7
+    assert latencies["register_queue_ms"]["p95"] is None
+    assert report["by_workload"]["short_read"]["success_latency_missing"]["register_queue_ms"] == 1
     assert latencies["hub_to_completion"]["p99"] == (now - 130) * 1000
     assert report["by_workload"]["file_write"]["success_latency_ms"]["hub_first_dispatch"]["p95"] is None
     conditions = {(r["workload"], r["connection"], r["admission"]): r for r in report["by_admission_condition"]}

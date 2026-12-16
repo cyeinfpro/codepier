@@ -736,3 +736,48 @@ async def test_loopback_http11_connections_are_bounded_and_reused():
         await server.wait_closed()
         if handlers:
             await asyncio.wait_for(asyncio.gather(*handlers), 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["admit", "complete"])
+@pytest.mark.parametrize("failure", [asyncio.CancelledError, TimeoutError])
+async def test_receipt_is_owned_by_commit_not_the_waiter(monkeypatch, phase, failure):
+    gateway, principal, backend, *_ = make_gateway(monkeypatch)
+    original = gateway.store.run
+    fired = False
+
+    async def interrupt_after_commit(fn, *args, **kwargs):
+        nonlocal fired
+        value = await original(fn, *args, **kwargs)
+        if not fired and fn.__name__ == phase:
+            fired = True
+            raise failure()
+        return value
+
+    monkeypatch.setattr(gateway.store, "run", interrupt_after_commit)
+
+    async def call():
+        return await gateway.call(
+            principal, "run", {"number": 1}, lambda: principal, request_key="commit-boundary"
+        )
+
+    try:
+        if failure is asyncio.CancelledError:
+            with pytest.raises(failure):
+                await call()
+        elif phase == "admit":
+            with pytest.raises(DevError) as error:
+                await call()
+            assert error.value.details["outcome"] == "not_sent"
+        else:
+            assert (await call())["_meta"]["codepier/callId"]
+
+        assert fired
+        row = gateway.store.one("SELECT id,state,result FROM gateway_calls")
+        assert row["state"] == ("rejected" if phase == "admit" else "completed")
+        assert backend.calls == ([] if phase == "admit" else [1])
+        assert (await call())["_meta"]["codepier/callId"] == row["id"]
+        assert backend.calls == [1]
+    finally:
+        await gateway.close()
+        gateway.store.db.close()

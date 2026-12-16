@@ -1,6 +1,7 @@
 """Per-router, credential-scoped waits. A cancelled wait never cancels durable work."""
 
 import asyncio
+from contextlib import contextmanager
 from contextvars import ContextVar
 import hashlib
 import json
@@ -94,9 +95,27 @@ class Streams:
         if existing is not None:
             self._stop_meta.pop(id(existing), None)
 
+    def _require_capacity(self, key, *, moving=None):
+        group, count = 0, 0
+        for candidate in self.active:
+            count += 1
+            if candidate[:-1] == key[:-1] or (key[2] is not None and candidate[:3] == key[:3]):
+                group += 1
+        for candidate, events in self._pending_cancels.items():
+            pending = len(events) - int(
+                moving is not None and moving[0] == candidate and moving[1] in events
+            )
+            count += pending
+            if candidate[:-1] == key[:-1] or (key[2] is not None and candidate[:3] == key[:3]):
+                group += pending
+        if count >= self.global_limit or group >= self.per_principal_limit:
+            raise DevError("TOO_MANY_STREAMS", "当前连接等待中的请求过多", 429)
+
     def register_cancel(self, request, principal, identifier, stop):
-        """Track a pre-SSE wait Event so notifications/cancelled wakes even before SSE upgrade."""
+        """Reserve a bounded observer slot before the response chooses JSON or SSE."""
         key = self.key(request, principal, identifier)
+        self._reap_stale()
+        self._require_capacity(key)
         bucket = self._pending_cancels.setdefault(key, set())
         bucket.add(stop)
         return key, stop
@@ -116,11 +135,7 @@ class Streams:
         key = self.key(request, principal, identifier)
         if key in self.active:
             raise DevError("DUPLICATE_REQUEST", "此连接正在处理同一请求编号", 409)
-        principal_count = sum(
-            k[:-1] == key[:-1] or (key[2] is not None and k[:3] == key[:3]) for k in self.active
-        )
-        if len(self.active) >= self.global_limit or principal_count >= self.per_principal_limit:
-            raise DevError("TOO_MANY_STREAMS", "当前连接等待中的请求过多", 429)
+        self._require_capacity(key, moving=cancel_token)
         if cancel_token is not None:
             self.unregister_cancel(cancel_token)
         stop = stop or asyncio.Event()
@@ -138,6 +153,52 @@ class Streams:
         if task is not None:
             task.add_done_callback(finished)
         return stop
+
+    def _try_reserve(self, request, principal, identifier, stop):
+        try:
+            return self.register_cancel(request, principal, identifier, stop)
+        except DevError as error:
+            if error.code != "TOO_MANY_STREAMS":
+                raise
+            stop.set()
+            return None
+
+    @contextmanager
+    def observe(self, request, principal, identifier, wait, ready, *, immediate=False):
+        stop = asyncio.Event()
+        work = asyncio.current_task()
+        token = timer = None
+
+        def promote():
+            nonlocal token
+            if ready.done() or work is None or work.done():
+                return
+            ready.set_result(
+                self.begin(request, principal, identifier, stop=stop, cancel_token=token, task=work)
+            )
+            token = None
+
+        def delayed():
+            try:
+                promote()
+            except DevError:
+                stop.set()
+
+        context = wait_cancelled.set(stop)
+        try:
+            if wait > 0:
+                token = self._try_reserve(request, principal, identifier, stop)
+                if not stop.is_set():
+                    if immediate:
+                        promote()
+                    elif wait > self.grace_seconds:
+                        timer = asyncio.get_running_loop().call_later(self.grace_seconds, delayed)
+            yield stop
+        finally:
+            if timer is not None:
+                timer.cancel()
+            self.unregister_cancel(token)
+            wait_cancelled.reset(context)
 
     def cancel(self, request, principal, identifier):
         key = self.key(request, principal, identifier)

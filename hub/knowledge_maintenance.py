@@ -51,6 +51,19 @@ MAX_DEVICE_RECORDS = 32
 BATCH = 4
 ACTIVE = {"queued", "running", "reconnecting", "cancelling", "unknown"}
 LOGGER = logging.getLogger(__name__)
+CURSOR_CONFLICT = "KNOWLEDGE_CURSOR_CONFLICT"
+REVIEW_BUILD_ERRORS = frozenset(
+    {
+        CURSOR_CONFLICT,
+        "KNOWLEDGE_CONFLICT",
+        "KNOWLEDGE_MISSING",
+        "KNOWLEDGE_PROGRESS_CORRUPT",
+        "KNOWLEDGE_SCAN_LIMIT",
+        "KNOWLEDGE_STORAGE_LIMIT",
+    }
+)
+_RECOVERY_PENDING = "_cursor_recovery_pending"
+_RECOVERY_ATTEMPTED = "_cursor_recovery_attempted"
 
 
 def key_for(project, args):
@@ -233,7 +246,9 @@ class KnowledgeMaintenance:
             return True
         victim = self.store.one(
             f"""SELECT id FROM knowledge_maintenance
-            WHERE origin='auto' AND id<>? AND state<>'needs_review' {device_filter}
+            WHERE origin='auto' AND id<>?
+              AND state NOT IN ('needs_review','refreshing','submitting')
+              AND operation_id='' AND pending_key='' AND cursor='' {device_filter}
             ORDER BY enabled, COALESCE(last_write, 0), id LIMIT 1""",
             parameters,
         )
@@ -394,6 +409,146 @@ class KnowledgeMaintenance:
             ),
         )
 
+    def _finish_failed(self, row, operation):
+        try:
+            receipt = self.runtime.operation_result(operation)
+        except (DevError, InvalidToken, ValueError, TypeError):
+            receipt = None
+        error = (
+            receipt.get("error")
+            if isinstance(receipt, dict) and receipt.get("ok") is False
+            else None
+        )
+        code = error.get("code") if isinstance(error, dict) else None
+        if not isinstance(code, str):
+            code = ""
+        if row["state"] == "initializing":
+            self.update(
+                row,
+                "initial_build_failed",
+                error=code if code in REVIEW_BUILD_ERRORS else "KNOWLEDGE_INITIAL_BUILD_FAILED",
+                disable=True,
+            )
+            return
+
+        options = json.loads(row["build_options"])
+        recover = (
+            operation["state"] == "failed"
+            and code == CURSOR_CONFLICT
+            and row["cursor"]
+            and not options.get(_RECOVERY_ATTEMPTED)
+        )
+        if (
+            operation["state"] == "cancelled"
+            or options.get(_RECOVERY_PENDING)
+            or (code in REVIEW_BUILD_ERRORS and not recover)
+        ):
+            reason = (
+                code
+                if code in REVIEW_BUILD_ERRORS
+                else "CANCELLED"
+                if operation["state"] == "cancelled"
+                else "KNOWLEDGE_RECOVERY_UNCONFIRMED"
+            )
+            self.update(row, "needs_review", error=reason, disable=True)
+            return
+        if recover:
+            # The existing cursor stays on the wire. A legacy Agent therefore
+            # still fails closed rather than starting an unguarded first batch.
+            options[_RECOVERY_PENDING] = options[_RECOVERY_ATTEMPTED] = True
+            options.pop("entries", None)
+        with self.store.transaction():
+            changed = self.store.execute(
+                """UPDATE knowledge_maintenance
+                   SET operation_id='',pending_key='',build_options=?
+                   WHERE id=? AND enabled=1 AND generation=?
+                     AND operation_id=? AND pending_key=? AND cursor=?""",
+                (
+                    json.dumps(options),
+                    row["id"],
+                    row["generation"],
+                    row["operation_id"],
+                    row["pending_key"],
+                    row["cursor"],
+                ),
+            )
+            if changed.rowcount:
+                self.update(
+                    row,
+                    "recovering_cursor" if recover else "backoff",
+                    error=CURSOR_CONFLICT if recover else "KNOWLEDGE_REFRESH_FAILED",
+                    delay=0 if recover else min(3600, INTERVAL * 2 ** min(row["failures"] + 1, 5)),
+                )
+
+    @staticmethod
+    def _build_args(row):
+        options = json.loads(row["build_options"])
+        bootstrap = options.pop("bootstrap", False)
+        recovery_pending = options.pop(_RECOVERY_PENDING, False)
+        options.pop(_RECOVERY_ATTEMPTED, None)
+        args = {
+            **options,
+            "project": row["project_id"],
+            "max_files": row["max_files"],
+            "auto_refresh": None,
+            "incremental": not (bootstrap or recovery_pending),
+            "cursor": row["cursor"],
+            "idempotency_key": row["pending_key"] or "knowledge-auto-" + uuid.uuid4().hex,
+        }
+        if recovery_pending:
+            if not row["cursor"]:
+                raise ValueError("Recovery requires the original cursor")
+            args["expected_revision"] = "new"
+        if row["workspace"]:
+            args["workspace_id"] = row["workspace"]
+        return args
+
+    def _finish_succeeded(self, row, args, operation, outcome):
+        self.store.execute(
+            "UPDATE knowledge_maintenance SET operation_id='',pending_key='' WHERE id=? AND generation=?",
+            (row["id"], row["generation"]),
+        )
+        if outcome.get("state") == "building":
+            args["cursor"] = outcome["cursor"]
+            continuation = outcome.get("continuation", {})
+            if continuation.get("entries"):
+                args["entries"] = continuation["entries"]
+            build_options = json.loads(row["build_options"])
+            build_options["entries"] = args.get("entries", [])
+            if build_options.pop(_RECOVERY_PENDING, False):
+                args.pop("expected_revision", None)
+                args["incremental"] = True
+            self.store.execute(
+                "UPDATE knowledge_maintenance SET cursor=?,build_options=? WHERE id=? AND generation=?",
+                (args["cursor"], json.dumps(build_options), row["id"], row["generation"]),
+            )
+            self.update(row, "building", delay=0)
+        else:
+            args["cursor"] = ""
+            args["incremental"] = True
+            args.pop("expected_revision", None)
+            args.pop("entries", None)
+            build_options = json.loads(row["build_options"])
+            build_options.pop("entries", None)
+            build_options.pop("bootstrap", None)
+            build_options.pop(_RECOVERY_PENDING, None)
+            build_options.pop(_RECOVERY_ATTEMPTED, None)
+            self.store.execute(
+                "UPDATE knowledge_maintenance SET cursor='',build_options=? WHERE id=? AND generation=?",
+                (json.dumps(build_options), row["id"], row["generation"]),
+            )
+            self.update(row, "watching", success=True, success_at=operation["updated"])
+        row = {
+            **row,
+            "operation_id": "",
+            "pending_key": "",
+            "failures": 0,
+            "last_success": row["last_success"]
+            if outcome.get("state") == "building"
+            else operation["updated"],
+        }
+        return row
+
     def prepare(self, identifier):
         row = self.store.one("SELECT * FROM knowledge_maintenance WHERE id=?", (identifier,))
         if not row or not row["enabled"] or row["next_at"] > time.time():
@@ -411,19 +566,7 @@ class KnowledgeMaintenance:
             # including legacy installations without IAM migrations enabled.
             data["admin"] = data["instance_admin"] = False
             principal = refresh_principal(self.store, Principal(**data))
-            options = json.loads(row["build_options"])
-            bootstrap = options.pop("bootstrap", False)
-            args = {
-                **options,
-                "project": row["project_id"],
-                "max_files": row["max_files"],
-                "auto_refresh": None,
-                "incremental": not bootstrap,
-                "cursor": row["cursor"],
-                "idempotency_key": row["pending_key"] or "knowledge-auto-" + uuid.uuid4().hex,
-            }
-            if row["workspace"]:
-                args["workspace_id"] = row["workspace"]
+            args = self._build_args(row)
             # Reuse the complete public validation/room/role/project pathway.
             prepared = self.runtime._invoke("project_knowledge_build", args, principal)
             project = prepared.project
@@ -442,24 +585,7 @@ class KnowledgeMaintenance:
                     self.update(row, row["state"], delay=BUSY_RETRY)
                     return None
                 if operation["state"] != "succeeded":
-                    if row["state"] == "initializing":
-                        self.update(
-                            row,
-                            "initial_build_failed",
-                            error="KNOWLEDGE_INITIAL_BUILD_FAILED",
-                            disable=True,
-                        )
-                        return None
-                    self.store.execute(
-                        "UPDATE knowledge_maintenance SET operation_id='',pending_key='' WHERE id=? AND generation=?",
-                        (row["id"], row["generation"]),
-                    )
-                    self.update(
-                        row,
-                        "backoff",
-                        error="KNOWLEDGE_REFRESH_FAILED",
-                        delay=min(3600, INTERVAL * 2 ** min(row["failures"] + 1, 5)),
-                    )
+                    self._finish_failed(row, operation)
                     return None
                 try:
                     receipt = self.runtime.operation_result(operation)
@@ -480,43 +606,7 @@ class KnowledgeMaintenance:
                         row, "needs_review", error="KNOWLEDGE_OUTCOME_UNCONFIRMED", disable=True
                     )
                     return None
-                self.store.execute(
-                    "UPDATE knowledge_maintenance SET operation_id='',pending_key='' WHERE id=? AND generation=?",
-                    (row["id"], row["generation"]),
-                )
-                if outcome.get("state") == "building":
-                    args["cursor"] = outcome["cursor"]
-                    continuation = outcome.get("continuation", {})
-                    if continuation.get("entries"):
-                        args["entries"] = continuation["entries"]
-                    build_options = json.loads(row["build_options"])
-                    build_options["entries"] = args.get("entries", [])
-                    self.store.execute(
-                        "UPDATE knowledge_maintenance SET cursor=?,build_options=? WHERE id=? AND generation=?",
-                        (args["cursor"], json.dumps(build_options), row["id"], row["generation"]),
-                    )
-                    self.update(row, "building", delay=0)
-                else:
-                    args["cursor"] = ""
-                    args["incremental"] = True
-                    args.pop("entries", None)
-                    build_options = json.loads(row["build_options"])
-                    build_options.pop("entries", None)
-                    build_options.pop("bootstrap", None)
-                    self.store.execute(
-                        "UPDATE knowledge_maintenance SET cursor='',build_options=? WHERE id=? AND generation=?",
-                        (json.dumps(build_options), row["id"], row["generation"]),
-                    )
-                    self.update(row, "watching", success=True, success_at=operation["updated"])
-                row = {
-                    **row,
-                    "operation_id": "",
-                    "pending_key": "",
-                    "failures": 0,
-                    "last_success": row["last_success"]
-                    if outcome.get("state") == "building"
-                    else operation["updated"],
-                }
+                row = self._finish_succeeded(row, args, operation, outcome)
                 args["idempotency_key"] = "knowledge-auto-" + uuid.uuid4().hex
                 prepared = self.runtime._invoke("project_knowledge_build", args, principal)
             if not self.runtime.online(project["device_id"]):

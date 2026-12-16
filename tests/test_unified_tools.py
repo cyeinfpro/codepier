@@ -479,3 +479,45 @@ def test_recovery_separates_argument_rejection_from_transport_and_unknown_outcom
     uncertain = operation_recovery({'state': 'needs_review', 'id': 'original'}, online=True)
     assert uncertain['category'] == 'outcome_unconfirmed' and not uncertain['task_outcome_confirmed']
     assert uncertain['next_action'] == 'query_original_operation' and not uncertain['automatic_replay']
+
+
+@pytest.mark.asyncio
+async def test_first_dispatch_wait_uses_elapsed_budget_and_cancels_only_observer(monkeypatch):
+    import asyncio
+    import time
+    from types import SimpleNamespace
+
+    from hub.mcp_streams import wait_cancelled
+    from hub.runtime import Runtime, call_wait_deadline
+
+    owner = SimpleNamespace(wait_seconds=30)
+    receipt = asyncio.get_running_loop().create_future()
+    deadline_token = call_wait_deadline.set(time.monotonic() - 1)
+    try:
+        assert not await Runtime._first_receipt_ready(owner, receipt)
+        assert not receipt.done()
+    finally:
+        call_wait_deadline.reset(deadline_token)
+
+    stop = asyncio.Event()
+    token = wait_cancelled.set(stop)
+    try:
+        waiter = asyncio.create_task(Runtime._first_receipt_ready(owner, receipt))
+        await asyncio.sleep(0)
+        stop.set()
+        assert not await asyncio.wait_for(waiter, 1)
+        assert not receipt.done()
+        receipt.set_result({"ok": True})
+        assert await Runtime._first_receipt_ready(owner, receipt)
+    finally:
+        wait_cancelled.reset(token)
+
+
+def test_waited_single_exec_keeps_receipt_identity_outside_projection():
+    plan = u.translate('act', {'action': 'exec', 'project': 'P', 'command': 'ls', 'idempotency_key': KEY})
+    receipt = ut.InvocationReceipt()
+    receipt.record({"operation_id": "original", "pending": True})
+    waited = {"operation_id": "original", "pending": True}
+    assert receipt.pending_exec({"operations": [waited]}, "process", {}, plan) == (waited, plan.args)
+    assert receipt.pending_exec({"operations": [waited, waited]}, "process", {}, plan) == (None, None)
+    assert receipt.pending_exec({"operations": [{"operation_id": "different"}]}, "process", {}, plan) == (None, None)

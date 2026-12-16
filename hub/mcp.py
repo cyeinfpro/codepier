@@ -499,7 +499,7 @@ def make_router(auth: Auth, runtime: Runtime, public_url):
     router = APIRouter()
     tools = ToolRouter(runtime.store, runtime.gateway)
     tasks = TaskService(runtime)
-    from hub.mcp_streams import Streams, wait_cancelled
+    from hub.mcp_streams import Streams
 
     streams = Streams()
     run_read = _store_run_read(runtime.store)
@@ -723,8 +723,6 @@ def make_router(auth: Auth, runtime: Runtime, public_url):
                         {"requiredCapabilities": {"extensions": {TASK_EXTENSION: {}}}},
                     )
                 task_id = task_arguments(method, params)
-                result = await tasks.call(method, task_id, principal)
-                principal = await _revalidate_principal()
                 task_presentation = (
                     {
                         "view": 2,
@@ -743,15 +741,15 @@ def make_router(auth: Auth, runtime: Runtime, public_url):
                         "output_mode": output_mode,
                     }
                 )
-                # Refresh the original credential again after cooperative cancel.
-                latest = await runtime.store.run(
-                    tasks.get,
+                # One final authorized projection; mutation acknowledgments
+                # verify the binding without decrypting/rendering a result twice.
+                result = await tasks.call(
+                    method,
                     task_id,
                     principal,
                     presentation=task_presentation,
+                    reauthenticate=_revalidate_principal,
                 )
-                if method == "tasks/get":
-                    result = latest
                 if method == "tasks/cancel":
                     mark("task_cancel_acknowledged", operation_id=task_id)
             elif method == "tools/list":
@@ -784,6 +782,7 @@ def make_router(auth: Auth, runtime: Runtime, public_url):
                     )
                 try:
                     route = await run_read(tools.resolve, principal, name)
+                    operation_id = None
                     mark("route_resolved", tool=name)
                     if route.backend == "remote":
                         mark("invoke_started")
@@ -795,10 +794,12 @@ def make_router(auth: Auth, runtime: Runtime, public_url):
                             request_key=metadata.get("codepier/idempotencyKey"),
                         )
                     else:
+                        from hub import unified_tools
+
+                        receipt = unified_tools.InvocationReceipt()
                         if name in UNIFIED_TOOLS:
-                            # Translate once into the exact legacy public call; every
-                            # later step (trace, authorization, rendering) uses it.
-                            from hub import unified_tools
+                            # Translation and rendering may disagree on an alias;
+                            # the receipt retains the identity of the original call.
 
                             plan = await unified_tools.prepare(runtime, name, arguments, principal)
                             name, arguments = plan.tool, plan.args
@@ -817,57 +818,23 @@ def make_router(auth: Auth, runtime: Runtime, public_url):
                         )
                         request.state.codepier_call_trace = trace
                         expected_wait = _expected_wait_seconds(name, arguments, plan, runtime)
-                        stop = asyncio.Event()
-                        cancel_token = streams.register_cancel(request, principal, identifier, stop)
-                        promote_timer = None
-                        work_task = asyncio.current_task()
-                        reset_wait = wait_cancelled.set(stop)
-                        try:
-                            wants_immediate_sse = (
-                                "progressToken" in metadata and expected_wait > 0
-                            ) or (
-                                request.query_params.get("stream") == "1"
-                                and expected_wait > streams.grace_seconds
-                            )
-                            if wants_immediate_sse:
-                                promoted = streams.begin(
-                                    request,
-                                    principal,
-                                    identifier,
-                                    stop=stop,
-                                    cancel_token=cancel_token,
-                                    task=work_task,
-                                )
-                                cancel_token = None
-                                stream_ready.set_result(promoted)
-                            elif expected_wait > streams.grace_seconds:
-
-                                def _promote_sse():
-                                    nonlocal cancel_token
-                                    if stream_ready.done() or work_task is None or work_task.done():
-                                        return
-                                    try:
-                                        promoted = streams.begin(
-                                            request,
-                                            principal,
-                                            identifier,
-                                            stop=stop,
-                                            cancel_token=cancel_token,
-                                            task=work_task,
-                                        )
-                                        cancel_token = None
-                                        stream_ready.set_result(promoted)
-                                    except DevError:
-                                        stop.set()
-
-                                promote_timer = asyncio.get_running_loop().call_later(
-                                    streams.grace_seconds, _promote_sse
-                                )
+                        immediate = "progressToken" in metadata or (
+                            request.query_params.get("stream") == "1"
+                            and expected_wait > streams.grace_seconds
+                        )
+                        with streams.observe(
+                            request,
+                            principal,
+                            identifier,
+                            expected_wait,
+                            stream_ready,
+                            immediate=immediate,
+                        ) as stop:
                             started = time.monotonic()
                             mark("invoke_started")
                             if plan is not None:
                                 value, name, arguments = await unified_tools.execute(
-                                    runtime, plan, principal
+                                    runtime, plan, principal, receipt=receipt
                                 )
                             elif (
                                 name == "operations_wait"
@@ -881,12 +848,9 @@ def make_router(auth: Auth, runtime: Runtime, public_url):
                                 )
                             else:
                                 value = await runtime.invoke(name, arguments, principal)
-                        finally:
-                            if promote_timer is not None:
-                                promote_timer.cancel()
-                            if cancel_token is not None:
-                                streams.unregister_cancel(cancel_token)
-                            wait_cancelled.reset(reset_wait)
+                        if receipt.operation_id is None:
+                            receipt.record(value)
+                        operation_id = receipt.operation_id
                         principal = await _revalidate_principal()
                         trace = trace or await _begin_poll_trace(
                             runtime, principal, name, metadata, arguments, value, started
@@ -964,22 +928,20 @@ def make_router(auth: Auth, runtime: Runtime, public_url):
                         except Exception:
                             runtime.diagnostics.connection.write_errors += 1
                         if trace:
-                            trace["operation_id"] = (
-                                value.get("operation_id") or trace["operation_id"]
-                            )
+                            trace["operation_id"] = operation_id or trace["operation_id"]
                             trace["status"] = "tool_error" if result.get("isError") else "complete"
-                        if modern and name == "exec" and task_supported(metadata):
-                            created = await runtime.store.run(
-                                tasks.create, value, arguments, principal
-                            )
-                            if created is not None:
-                                result = created
+                        if modern and task_supported(metadata):
+                            pending, task_args = receipt.pending_exec(value, name, arguments, plan)
+                            if pending is not None:
+                                created = await runtime.store.run(
+                                    tasks.create, pending, task_args, principal
+                                )
+                                if created is not None:
+                                    result = created
                     observed = result.body if isinstance(result, CreatedTask) else result
                     mark(
                         "tool_returned",
-                        operation_id=value.get("operation_id")
-                        if route.backend != "remote"
-                        else None,
+                        operation_id=operation_id,
                         outcome="tool_error" if observed.get("isError") else "complete",
                     )
                 except DevError as exc:

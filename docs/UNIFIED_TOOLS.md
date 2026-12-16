@@ -51,7 +51,10 @@ call returns the same structured result as the legacy call.
 ## Additions that do not widen authority
 
 * **Inline waiting.** Unless `wait=0`, a pending receipt is waited on (same operation ID, `process wait`, at most
-  `wait` seconds, default 30, max 60). Waiting never restarts or replays work.
+  `wait` seconds, default 30, max 60). Time already spent admitting the original call reduces the remaining
+  inline wait. If waiting expires, the observer disconnects, or waiting capacity is full, use the original
+  operation receipt. Stopping one wait does not cancel execution or replay work. Work cancellation remains
+  an explicit operation with its own acknowledgment.
 * **Collaboration handle.** When a collaboration result issues consumer or connection credentials, the response
   also carries `handle` (`cph1.` + payload encrypted with the store cipher, bound to user and space, 7-day
   expiry). Passing `args.handle` fills `consumer_session_id`, `consumer_fence`, `consumer_proof`,

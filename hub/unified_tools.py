@@ -10,6 +10,7 @@ same operation ID, and help that answers in unified terms.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import json
 import math
 import time
@@ -374,18 +375,42 @@ async def _wait(runtime, plan, value, principal, started=None):
     return latest, "process", call
 
 
-async def execute(runtime, plan, principal):
+@dataclass
+class InvocationReceipt:
+    """Identity of the original native call, independent of the rendered view."""
+
+    operation_id: str | None = None
+
+    def record(self, value):
+        if isinstance(value, dict) and isinstance(value.get("operation_id"), str):
+            self.operation_id = value["operation_id"]
+
+    def pending_exec(self, value, tool, arguments, plan):
+        if plan is not None and plan.tool == "exec" and tool == "process":
+            rows = value.get("operations") if isinstance(value, dict) else None
+            if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict):
+                row = rows[0]
+                if self.operation_id is not None and row.get("operation_id") == self.operation_id:
+                    return row, plan.args
+        if tool == "exec":
+            return value, arguments
+        return None, None
+
+
+async def execute(runtime, plan, principal, *, receipt=None):
     """Returns (value, legacy tool name, legacy arguments) for rendering."""
     if plan.local is not None:
         return plan.local, plan.tool, plan.args
-    from hub.runtime import call_wait_budget
+    from hub.runtime import call_wait_deadline
 
     started = time.monotonic()
-    token = call_wait_budget.set(float(plan.wait or 0))
+    token = call_wait_deadline.set(started + float(plan.wait or 0))
     try:
         value = await runtime.invoke(plan.tool, plan.args, principal)
     finally:
-        call_wait_budget.reset(token)
+        call_wait_deadline.reset(token)
+    if receipt is not None:
+        receipt.record(value)
     if plan.collab and isinstance(value, dict):
         value = _mint(runtime, plan, value, principal)
     if (

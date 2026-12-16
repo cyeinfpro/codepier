@@ -301,7 +301,8 @@ def test_final_check_retains_original_vps_binding_after_wire_redaction(delivery,
     def check(request, project):
         seen.append(request.get('vps_ref'))
         return None if allowed else 'fixture binding revoked'
-    def transport(request, project):
+    def transport(request, project, *, agent):
+        assert agent is e.runtime.connections["hot"]
         return {k:v for k,v in request.items() if k!='vps_ref'}
     monkeypatch.setattr(e.runtime.vps, 'permission_error', check)
     monkeypatch.setattr(e.runtime.vps, 'transport', transport)

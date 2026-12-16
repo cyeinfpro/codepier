@@ -74,9 +74,9 @@ async def test_cancelled_waiter_hands_lock_on():
     assert not lock.locked()
 
 
-def test_only_transcript_and_artifact_frames_are_bulk():
-    assert is_bulk({"type": "native_sync"}) and is_bulk({"type": "artifact_chunk"})
-    for kind in ("accepted", "started", "result", "status", "trace", "heartbeat", "native_reply", "output"):
+def test_background_frames_never_fence_normal_receipts():
+    assert all(is_bulk({"type": kind}) for kind in ("native_sync", "artifact_chunk", "trace"))
+    for kind in ("accepted", "started", "result", "status", "heartbeat", "native_reply", "output"):
         assert not is_bulk({"type": kind})
 
 
@@ -465,3 +465,70 @@ async def test_runtime_shutdown_drains_native_sync_tasks_and_discards_queued_fra
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+def status_reply_fixture():
+    from agent.runner import Agent
+
+    agent = Agent.__new__(Agent)
+    agent.socket = object()
+    agent._reply_tasks = set()
+    agent._status_replies = {}
+    agent._status_reply_slots = asyncio.Semaphore(2)
+    agent._status_replies_deferred = 0
+    return agent
+
+
+@pytest.mark.asyncio
+async def test_repeated_probes_share_one_inflight_reply_and_pick_up_terminal_state():
+    agent = status_reply_fixture()
+    entered, unblock = asyncio.Event(), asyncio.Event()
+    state = "running"
+    sent = []
+
+    async def report(identifier, *, expected_socket):
+        captured = state
+        entered.set()
+        await unblock.wait()
+        assert expected_socket is agent.socket
+        sent.append((identifier, captured))
+
+    agent.report_status = report
+    agent._dispatch_status_reply("operation")
+    await asyncio.wait_for(entered.wait(), 1)
+    state = "done"
+    for _ in range(300):
+        agent._dispatch_status_reply("operation")
+    assert len(agent._reply_tasks) == len(agent._status_replies) == 1
+    unblock.set()
+    await asyncio.gather(*agent._reply_tasks)
+    assert sent == [("operation", "running"), ("operation", "done")]
+    assert not agent._status_replies
+
+
+@pytest.mark.asyncio
+async def test_probe_is_pinned_to_its_socket_and_initial_cancel_releases_capacity():
+    agent = status_reply_fixture()
+    unblock = asyncio.Event()
+    sent = []
+
+    async def report(identifier, *, expected_socket):
+        await unblock.wait()
+        if expected_socket is agent.socket:
+            sent.append(identifier)
+
+    agent.report_status = report
+    agent._dispatch_status_reply("cancel-before-start")
+    work, = agent._reply_tasks
+    work.cancel()
+    await asyncio.gather(work, return_exceptions=True)
+    assert not agent._status_replies
+
+    agent._dispatch_status_reply("old")
+    await asyncio.sleep(0)
+    agent._dispatch_status_reply("old")  # queue an additional snapshot
+    agent.socket = object()
+    agent._dispatch_status_reply("new")
+    unblock.set()
+    await asyncio.gather(*agent._reply_tasks)
+    assert sent == ["new"] and not agent._status_replies

@@ -1,8 +1,8 @@
 """Two-class WebSocket send gate: control receipts never queue behind bulk.
 
 The Agent shares one authenticated socket for operation receipts
-(accepted/started/status/result/trace/heartbeat/native_reply) and for bulk
-background traffic (native transcript backfill, artifact chunks). A plain FIFO
+(accepted/started/status/result/heartbeat/native_reply) and for bulk
+background traffic (native transcript backfill, artifact chunks and traces). A plain FIFO
 lock lets a burst of 256 KiB transcript frames delay an ``accepted`` receipt by
 seconds; the Hub then redelivers the call and records late acceptance.
 
@@ -18,7 +18,7 @@ import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
 
-BULK_TYPES = frozenset({"native_sync", "artifact_chunk"})
+BULK_TYPES = frozenset({"native_sync", "artifact_chunk", "trace"})
 
 
 def is_bulk(body) -> bool:

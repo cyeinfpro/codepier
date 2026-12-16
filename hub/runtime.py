@@ -140,7 +140,9 @@ _REPLY_ENQUEUE_TIMEOUT_SECONDS = 45.0
 # Caller-owned synchronous wait budget (seconds) for the first dispatch round.
 # ``None`` keeps the legacy HUB_CALL_WAIT_SECONDS behavior; the unified
 # query/act entry point sets it so one call never waits longer than ``wait``.
-call_wait_budget: ContextVar[float | None] = ContextVar("codepier_call_wait_budget", default=None)
+call_wait_deadline: ContextVar[float | None] = ContextVar(
+    "codepier_call_wait_deadline", default=None
+)
 
 
 class _OutboundFrame:
@@ -1417,7 +1419,9 @@ class Runtime:
         watch: set[asyncio.Future] = {wait_task}
         future = self.futures.get(operation_id)
         if future is not None and not future.done():
-            watch.add(asyncio.shield(future))
+            # asyncio.wait does not cancel its inputs on timeout or upon
+            # observer cancellation. No dangling shield wrapper is needed.
+            watch.add(future)
         cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
         if cancel_task is not None:
             watch.add(cancel_task)
@@ -2377,19 +2381,37 @@ class Runtime:
         self.wake_delivery()
         # Offline and long task submissions return a durable receipt immediately.
         if not background and await self.store.run_read(self.online, project["device_id"]):
-            try:
-                first_wait = self.wait_seconds
-                budget = call_wait_budget.get()
-                if budget is not None:
-                    first_wait = min(first_wait, max(0.0, budget))
-                if first_wait > 0 or future.done():
-                    result = await asyncio.wait_for(
-                        asyncio.shield(future), timeout=first_wait or None
-                    )
-                    return await self.store.run_read(self.authorized_result, id, result, principal)
-            except asyncio.TimeoutError:
-                pass
+            if await self._first_receipt_ready(future):
+                return await self.store.run_read(
+                    self.authorized_result, id, future.result(), principal
+                )
         return await self.store.run(self._pending_receipt, id, principal)
+
+    async def _first_receipt_ready(self, future):
+        from hub.mcp_streams import wait_cancelled
+
+        if future.done():
+            return not future.cancelled()
+        deadline = call_wait_deadline.get()
+        remaining = self.wait_seconds
+        if deadline is not None:
+            remaining = min(remaining, deadline - time.monotonic())
+        stop = wait_cancelled.get()
+        if remaining <= 0 or (stop is not None and stop.is_set()):
+            return False
+        if stop is None:
+            await asyncio.wait({future}, timeout=remaining)
+        else:
+            cancel_wait = asyncio.create_task(stop.wait())
+            try:
+                await asyncio.wait(
+                    {future, cancel_wait}, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                cancel_wait.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await cancel_wait
+        return future.done() and not future.cancelled()
 
     def _pending_receipt(self, id, principal):
         with iam.read_scope(self.store):
@@ -3981,7 +4003,7 @@ class Runtime:
                 "cancelling"
                 if op["cancel_requested"]
                 else "running"
-                if kind == "started"
+                if kind == "started" or op["state"] == "running"
                 else "queued"
             )
             self.store.execute(
@@ -4004,7 +4026,7 @@ class Runtime:
                     "cancelling"
                     if op["cancel_requested"]
                     else "running"
-                    if data["status"] == "running"
+                    if data["status"] == "running" or op["state"] == "running"
                     else "queued"
                 )
                 self.store.execute(
@@ -4218,6 +4240,40 @@ class Runtime:
             return True, None
         return True, self._receive_operation_event(device_id, connection, data, authenticated=True)
 
+    def _receive_timed_receipt(self, device_id, connection, info, data, unpack_ms, queued_at):
+        started = time.monotonic()
+        current, reply = self._receive_agent_frame(device_id, connection, info, data)
+        if current:
+            self.delivery_metrics.receipt(
+                data["type"],
+                unpack_ms,
+                (started - queued_at) * 1000,
+                (time.monotonic() - started) * 1000,
+            )
+        return current, reply
+
+    @staticmethod
+    async def _read_wire_frame(websocket, channel):
+        packet = await asyncio.wait_for(websocket.receive_text(), 45)
+        started = time.monotonic()
+        data = await unpack_channel(channel, packet)
+        return data, (time.monotonic() - started) * 1000
+
+    async def _submit_control_frame(self, device_id, connection, info, data, unpack_ms):
+        if data.get("type") in ("accepted", "started", "status", "result"):
+            return await self.store.run_control(
+                self._receive_timed_receipt,
+                device_id,
+                connection,
+                info,
+                data,
+                unpack_ms,
+                time.monotonic(),
+            )
+        return await self.store.run_control(
+            self._receive_agent_frame, device_id, connection, info, data
+        )
+
     @staticmethod
     def _read_agent_protocol(connection, hello):
         from hub.project_runtimes import parse_advertisement
@@ -4416,8 +4472,7 @@ class Runtime:
             if not await self.store.run(self._register_agent, device_id, connection, info, device):
                 return
             while not self.stopping:
-                packet = await asyncio.wait_for(websocket.receive_text(), 45)
-                data = await unpack_channel(channel, packet)
+                data, unpack_ms = await self._read_wire_frame(websocket, channel)
                 kind = data.get("type")
                 if (
                     kind in {"artifact_chunk", "native_sync", "native_reply"}
@@ -4431,8 +4486,8 @@ class Runtime:
                     if current and self.connections.get(device_id) is connection:
                         connection.last_seen = time.time()
                 else:
-                    current, reply = await self.store.run_control(
-                        self._receive_agent_frame, device_id, connection, info, data
+                    current, reply = await self._submit_control_frame(
+                        device_id, connection, info, data, unpack_ms
                     )
                 if (
                     not current

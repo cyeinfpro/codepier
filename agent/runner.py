@@ -166,7 +166,7 @@ class Agent:
         self._ack_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=4096)
         self._queued_ack_ids: set[str] = set()
         self._ack_task: asyncio.Task | None = None
-        self._reply_tasks: set[asyncio.Task] = set()
+        self._init_probe_replies()
         self.metadata = MetadataSampler(self.build, self.lifecycle)
         self._metadata_task = None
         self._outbox_task = None
@@ -364,10 +364,53 @@ class Agent:
             # an accepted receipt or allow a timed-out mutation to execute.
             raise DevError("QUEUE_EXPIRED", "超过首次执行期限，尚未开始操作；请确认后重新提交")
 
+    def _init_probe_replies(self):
+        self._reply_tasks: set[asyncio.Task] = set()
+        # Probe replies are advisory; an original accepted or terminal receipt
+        # never needs a slot in this queue. A later probe can recover by ID.
+        self._status_replies: dict[tuple[int, str], asyncio.Event] = {}
+        self._status_reply_slots = asyncio.Semaphore(8)
+        self._status_replies_deferred = 0
+
     def _dispatch_status_reply(self, identifier: str):
-        task = asyncio.create_task(self.report_status(identifier))
+        socket = self.socket
+        if socket is None:
+            return
+        key = (id(socket), identifier)
+        pending = self._status_replies.get(key)
+        if pending is not None:
+            pending.set()
+            return
+        if len(self._status_replies) >= 256:
+            self._status_replies_deferred += 1
+            return
+        pending = self._status_replies[key] = asyncio.Event()
+
+        task = asyncio.create_task(self._send_status_replies(key, socket, identifier, pending))
         self._reply_tasks.add(task)
-        task.add_done_callback(self._reply_done)
+        task.add_done_callback(lambda done: self._status_reply_done(key, pending, done))
+
+    def _release_status_reply(self, key, pending):
+        if self._status_replies.get(key) is pending:
+            self._status_replies.pop(key, None)
+
+    def _status_reply_done(self, key, pending, task):
+        self._release_status_reply(key, pending)  # Also cancellation before the coroutine starts.
+        self._reply_done(task)
+
+    async def _send_status_replies(self, key, socket, identifier, pending):
+        try:
+            while self.socket is socket:
+                # Retake the snapshot only after reaching the front of this queue.
+                async with self._status_reply_slots:
+                    if self.socket is not socket:
+                        return
+                    pending.clear()
+                    await self.report_status(identifier, expected_socket=socket)
+                if not pending.is_set():
+                    return
+        finally:
+            self._release_status_reply(key, pending)
 
     def _reply_done(self, task: asyncio.Task):
         self._reply_tasks.discard(task)
@@ -427,34 +470,38 @@ class Agent:
         )
         return {**caps, "artifact_stage": caps["exec"] is True}
 
-    def phase(self, id, stage, **detail):
+    def phase(self, id, stage, *, publish_trace=True, **detail):
         if not self.telemetry.record(id, stage, **detail):
             return None
         trace = self.telemetry.snapshot(id)
-        self.pending_output["trace:" + id] = {
-            "type": "trace",
-            "id": id,
-            "trace": trace,
-        }
-        self.output_wake.set()
+        if publish_trace:
+            self._queue_trace(id, trace)
         self._enqueue_journal_persist("telemetry")
         return trace
 
-    async def report_status(self, id):
+    def _queue_trace(self, id, trace):
+        self.pending_output["trace:" + id] = {"type": "trace", "id": id, "trace": trace}
+        self.output_wake.set()
+
+    async def report_status(self, id, *, expected_socket=None):
         state = self.journal.active_status(id)
         if state is None:
             state = await self.disk_call(self.journal.status, id)
-        has_cached = getattr(self.telemetry, "has_cached", None)
-        if callable(has_cached) and has_cached(id):
-            trace = self.telemetry.snapshot(id)
-        else:
-            trace = await self.disk_call(self.telemetry.snapshot, id)
-        await self.send({"type": "trace", "id": id, "trace": trace})
-        if state.get("result") is not None:
-            await self.send({"type": "result", "id": id, "result": state["result"]})
-        else:
-            await self.send({"type": "status", "id": id, "status": state["status"]})
-        if state.get("output_seq"):
+        packet = (
+            {"type": "result", "id": id, "result": state["result"]}
+            if state.get("result") is not None
+            else {"type": "status", "id": id, "status": state["status"]}
+        )
+        send_options = {} if expected_socket is None else {"expected_socket": expected_socket}
+        if not await self.send(packet, **send_options):
+            return
+        if expected_socket is not None and self.socket is not expected_socket:
+            return
+        # Phase events have their own coalesced transport. No telemetry
+        # database read or separate packet is required before a status reply.
+        if (seq := state.get("output_seq")) and seq >= self.pending_output.get(id, {}).get(
+            "seq", 0
+        ):
             self.pending_output[id] = {
                 "type": "output",
                 "id": id,
@@ -1425,7 +1472,36 @@ class Agent:
             "scheduler": self.scheduler.snapshot(project.get("id") or canonical_path(root)),
             "telemetry_errors": self.telemetry.errors,
             "telemetry_dropped": getattr(self.telemetry, "dropped", 0),
+            "probe_replies_deferred": self._status_replies_deferred,
         }
+
+    def _register_call(self, identifier, request, queued_at):
+        started = time.monotonic()
+        previous = self.journal.start(identifier, request)
+        return previous, {
+            "register_queue_ms": round((started - queued_at) * 1000),
+            "register_run_ms": round((time.monotonic() - started) * 1000),
+        }
+
+    @staticmethod
+    def _is_knowledge_maintenance(request):
+        maintenance = request.get("knowledge_maintenance")
+        return (
+            isinstance(maintenance, list)
+            and len(maintenance) == 3
+            and all(isinstance(value, str) and value for value in maintenance)
+        )
+
+    async def _report_accepted(self, id, bounded_execution):
+        sending = time.monotonic()
+        await self.send(
+            {
+                "type": "accepted",
+                "id": id,
+                **({"bounded_execution": bounded_execution} if bounded_execution else {}),
+            }
+        )
+        self.phase(id, "accepted", receipt_send_ms=round((time.monotonic() - sending) * 1000))
 
     async def handle(self, request):
         id = request["id"]
@@ -1438,6 +1514,7 @@ class Agent:
         core_ssh = request.get("core_ssh")
         bounded_execution = request.get("bounded_execution")
         runtime_requirement = request.get("project_runtime_requirement")
+        knowledge_maintenance = self._is_knowledge_maintenance(request)
         request = {k: request.get(k) for k in ("tool", "project", "args")}
         if bounded_execution is not None:
             # Unlike mutable transport policy, a time budget is immutable work
@@ -1446,7 +1523,9 @@ class Agent:
         if runtime_requirement is not None:
             request["project_runtime_requirement"] = runtime_requirement
         try:
-            previous = await self.disk_call(self.journal.start, id, request)
+            previous, registration = await self.disk_call(
+                self._register_call, id, request, time.monotonic()
+            )
             if previous is not None:
                 await self.send({"type": "result", "id": id, "result": previous})
                 return
@@ -1465,6 +1544,7 @@ class Agent:
                     }
                 )
             return
+        self.phase(id, "registered", publish_trace=False, **registration)
         try:
             if (
                 self.lifecycle.handoff_pending
@@ -1496,14 +1576,7 @@ class Agent:
                     raise DevError(
                         "BOUNDED_EXECUTION_MISMATCH", "原命令预算和首次执行身份不匹配", 409
                     )
-            await self.send(
-                {
-                    "type": "accepted",
-                    "id": id,
-                    **({"bounded_execution": bounded_execution} if bounded_execution else {}),
-                }
-            )
-            self.phase(id, "accepted")
+            await self._report_accepted(id, bounded_execution)
             tool, project, args = request["tool"], request["project"], request["args"]
             if (
                 not isinstance(tool, str)
@@ -1517,6 +1590,8 @@ class Agent:
             project = {
                 **project,
                 "_execution_policy": execution_policy,
+                "_knowledge_maintenance": tool == "project_knowledge_build"
+                and knowledge_maintenance,
                 # Hub response budget (CODEPIER_MCP_RESPONSE_BYTES); never from args.
                 "_response_bytes": _response_page_budget(request),
                 "_core_ssh": core_ssh,
@@ -1869,14 +1944,21 @@ class Agent:
                 except asyncio.TimeoutError:
                     pass
                 delay = min(delay * 2, 30)
-        self.phase(id, "result_ready")
+        await self._send_finished(id, result)
+
+    async def _send_finished(self, id, result):
+        final_trace = self.phase(id, "result_ready", publish_trace=False)
         self.telemetry.abandon(id)
         self.pending_output.pop(id, None)
         self.pending_output.pop("trace:" + id, None)
         self.finishing.discard(id)
         self.integration_projects.pop(id, None)
         self.integration_tool_names.pop(id, None)
-        await self.send({"type": "result", "id": id, "result": result})
+        sent = await self.send({"type": "result", "id": id, "result": result})
+        if sent and final_trace and final_trace[-1]["stage"] == "result_ready":
+            # Publish after (and independently of) the durable reply. Replaying
+            # the result keeps its immutable payload unchanged.
+            self._queue_trace(id, final_trace[-1:])
 
     def transfer_done(self, task):
         self.transfer_tasks.discard(task)

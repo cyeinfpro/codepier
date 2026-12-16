@@ -912,3 +912,30 @@ async def test_cancelled_metering_never_mutates_finished_trace():
     finally:
         unblocked.set()
     assert trace["token_usage"]["output"] == {"state": "unavailable"}
+
+
+@pytest.mark.asyncio
+async def test_sse_promotion_transfers_observer_slot_without_double_counting():
+    from types import SimpleNamespace
+    from hub.mcp_streams import Streams
+    from shared.util import DevError
+
+    streams = Streams(per_principal_limit=1, global_limit=1)
+    request = SimpleNamespace(headers={"authorization": "fixture"})
+    principal = SimpleNamespace(space_id="s", user_id="u", grant_id="g")
+    ready = asyncio.Event()
+    target = asyncio.create_task(ready.wait())
+    stop = asyncio.Event()
+    token = streams.register_cancel(request, principal, 1, stop)
+    with pytest.raises(DevError) as full:
+        streams.register_cancel(request, principal, 2, asyncio.Event())
+    assert full.value.code == "TOO_MANY_STREAMS"
+
+    assert streams.begin(request, principal, 1, stop=stop, cancel_token=token, task=target) is stop
+    assert not streams._pending_cancels
+    streams.cancel(request, principal, 1)
+    assert stop.is_set()
+    ready.set()
+    await target
+    await asyncio.sleep(0)
+    assert not streams.active

@@ -7,6 +7,7 @@ import time
 import threading
 from collections import OrderedDict
 from shared.computer_diagnostics import COMPUTER_STAGES, safe_detail
+from shared.delivery_telemetry import RECEIPT_FIELDS, safe_receipt_detail
 from shared.scheduler_config import safe_queue_detail
 from shared.ssh_diagnostics import SSH_STAGES, safe_ssh_detail
 from shared.process_diagnostics import PROCESS_STAGES, safe_process_detail
@@ -14,6 +15,7 @@ from shared.process_diagnostics import PROCESS_STAGES, safe_process_detail
 STAGES = (
     {
         "accepted",
+        "registered",
         "waiting_project",
         "waiting_resource",
         "waiting_worker",
@@ -200,6 +202,8 @@ class AgentTelemetry:
             allowed = safe_detail(detail)
         elif stage in SSH_STAGES:
             allowed = safe_ssh_detail(detail)
+        elif stage in RECEIPT_FIELDS:
+            allowed.update(safe_receipt_detail(stage, detail))
         elif stage in {"waiting_worker", "waiting_resource", "bypassed"}:
             allowed.update(safe_queue_detail(detail))
         # A wait is a transition, not a periodic heartbeat. Its original elapsed

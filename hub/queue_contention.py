@@ -7,6 +7,7 @@ import math
 import time
 
 from hub.worker_metrics import percentiles
+from shared.delivery_telemetry import safe_receipt_detail
 
 WAIT_STAGES = {"waiting_resource", "waiting_worker", "waiting_project"}
 TERMINAL = {"succeeded", "failed", "cancelled", "needs_review", "interrupted"}
@@ -232,6 +233,30 @@ def _agent_startup(events):
     return None
 
 
+def _agent_durations(events):
+    """Never pair stages across two executions/restarts of the same ID."""
+    durations = {}
+    start = persist = None
+    for event in events:
+        stage = event["stage"]
+        if stage == "registered":
+            durations, start, persist = {}, None, None
+        if stage in ("registered", "accepted"):
+            durations.update(safe_receipt_detail(stage, _event_object(event)))
+        if stage == "executing":
+            start, persist = event, None
+        elif stage == "persisting":
+            persist = event
+            durations["agent_executing_to_persisting"] = _event_duration(
+                start, event, "elapsed_ms", 1
+            )
+        elif stage == "result_ready":
+            durations["agent_persisting_to_ready"] = _event_duration(
+                persist, event, "elapsed_ms", 1
+            )
+    return durations
+
+
 def _trace_samples(store, rows, now):
     """Fetch only the stage metadata required by the offline report."""
     for offset in range(0, len(rows), 400):
@@ -240,10 +265,11 @@ def _trace_samples(store, rows, now):
         events = defaultdict(list)
         for event in store.all(
             f"""SELECT operation_id,source,stage,at,elapsed_ms,
-            CASE WHEN source='hub' THEN detail END AS detail FROM operation_events
+            CASE WHEN source='hub' OR stage IN ('accepted','registered') THEN detail END AS detail
+            FROM operation_events
             WHERE operation_id IN ({marks}) AND at<=? AND (
                 (source='hub' AND stage IN ('hub_received','dispatched','hub_completed')) OR
-                (source='agent' AND stage IN ('accepted','executing'))
+                (source='agent' AND stage IN ('registered','accepted','executing','persisting','result_ready'))
             ) ORDER BY operation_id,source,seq""",
             (*(row["id"] for row in batch), now),
         ):
@@ -265,7 +291,19 @@ class _BaselineBucket:
     def __init__(self):
         self.counts = Counter()
         self.timings = {
-            key: [] for key in ("hub_first_dispatch", "agent_to_executing", "hub_to_completion")
+            key: []
+            for key in (
+                "hub_first_dispatch",
+                "hub_dispatch_to_acceptance",
+                "hub_acceptance_to_completion",
+                "hub_to_completion",
+                "register_queue_ms",
+                "register_run_ms",
+                "receipt_send_ms",
+                "agent_to_executing",
+                "agent_executing_to_persisting",
+                "agent_persisting_to_ready",
+            )
         }
         self.oldest = None
 
@@ -282,6 +320,10 @@ class _BaselineBucket:
             "oldest_queued_age_seconds": self.oldest,
             "success_latency_ms": {
                 key: {"n": len(samples), **percentiles(samples)}
+                for key, samples in self.timings.items()
+            },
+            "success_latency_missing": {
+                key: self.counts["succeeded"] - len(samples)
                 for key, samples in self.timings.items()
             },
         }
@@ -307,10 +349,15 @@ class _BaselineBucket:
             self.counts["timeout_unknown"] += 1
         if row["state"] == "succeeded":
             received = hub.get("hub_received")
+            dispatched = hub.get("dispatched")
+            accepted = {"at": row["accepted_at"]}
             durations = {
-                "hub_first_dispatch": _event_duration(received, hub.get("dispatched"), "at", 1000),
+                "hub_first_dispatch": _event_duration(received, dispatched, "at", 1000),
+                "hub_dispatch_to_acceptance": _event_duration(dispatched, accepted, "at", 1000),
+                "hub_acceptance_to_completion": _event_duration(accepted, completed, "at", 1000),
                 "agent_to_executing": _agent_startup(agent),
                 "hub_to_completion": _event_duration(received, completed, "at", 1000),
+                **_agent_durations(agent),
             }
             for key, duration in durations.items():
                 if duration is not None:
@@ -332,7 +379,7 @@ def baseline_window_report(store, *, now=None, device_id=None, project_id=None):
         scope.append(" AND project_id=?")
         params.append(project_id)
     rows = store.all(
-        """SELECT id,tool,state,created,updated FROM operations WHERE created<=? AND (
+        """SELECT id,tool,state,created,updated,accepted_at FROM operations WHERE created<=? AND (
             created>? OR state='queued' OR (
                 state IN ('succeeded','failed','cancelled','needs_review','interrupted')
                 AND updated>? AND updated<=?

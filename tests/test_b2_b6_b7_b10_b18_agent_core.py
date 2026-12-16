@@ -544,9 +544,9 @@ async def test_ws_recv_loop_nonblocking_and_batches_acks(agent, monkeypatch):
     status_replies = []
     real_report_status = instance.report_status
 
-    async def capture_report_status(identifier):
+    async def capture_report_status(identifier, **options):
         status_replies.append(identifier)
-        return await real_report_status(identifier)
+        return await real_report_status(identifier, **options)
 
     monkeypatch.setattr(instance, "report_status", capture_report_status)
 
@@ -633,7 +633,9 @@ async def test_ws_recv_loop_nonblocking_and_batches_acks(agent, monkeypatch):
             await asyncio.gather(job, return_exceptions=True)
 
     assert time.monotonic() - t0 < 2.0
-    assert status_replies == [running_id, running_id]
+    # The two probes may share a state snapshot, depending on callback order.
+    assert status_replies and set(status_replies) == {running_id}
+    assert len(status_replies) <= 2
     assert instance.journal.is_cancelled(pending_id)
     assert instance.reconnect_window == 5
     # Verify all 3 ACKs were coalesced in batch and persisted to SQLite!

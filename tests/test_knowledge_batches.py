@@ -135,3 +135,71 @@ def test_map_over_old_entry_limit_remains_readable(workspace):
     engine.journal.db.commit()
     assert len(knowledge.load(engine, key)['payload']['entries']) == 5001
     assert knowledge.index_status(engine, project)['entries_count'] == 5001
+
+
+def open_recovery(workspace):
+    engine, project, root = workspace
+    (root / "a.py").write_text("pass\n")
+    published = knowledge.build(engine, project, {})["revision"]
+    (root / "b.py").write_text("pass\n")
+    old_progress = knowledge.build(engine, project, {"batch_size": 1})
+    key = knowledge.identity(engine, project)[2]
+    root.rename(root.with_name("old-directory"))
+    root.mkdir()
+    (root / "different.py").write_text("def repaired(): pass\n")
+    options = {"cursor": old_progress["cursor"], "expected_revision": "new", "incremental": False}
+    return {**project, "_knowledge_maintenance": True}, options, key, published
+
+
+def test_background_cursor_repair_preserves_previous_identity(workspace):
+    engine, project, root = workspace
+    recovery, options, old_key, old_map = open_recovery(workspace)
+    # The public args alone do not authorize abandoning a persisted cursor.
+    with pytest.raises(DevError) as error:
+        knowledge_refresh.build(engine, project, options)
+    assert error.value.code == "KNOWLEDGE_CURSOR_CONFLICT"
+
+    (root / "second.py").write_text("pass\n")
+    first = knowledge_refresh.build(engine, recovery, {**options, "batch_size": 1})
+    assert first["state"] == "building"
+    result = knowledge_refresh.build(
+        engine, recovery, {**first["continuation"], "incremental": True, "expected_revision": ""}
+    )
+    assert result["state"] == "ready" and result["entries_count"] == 2
+    assert query(workspace)["state"] == "ready"
+    assert knowledge.load(engine, old_key)["revision"] == old_map
+    assert engine.journal.db.execute(
+        "SELECT cursor FROM knowledge_build_progress WHERE map_key=?", (old_key,)
+    ).fetchone()[0] == options["cursor"]
+
+
+@pytest.mark.parametrize("batch_size", [1, 2_000])
+@pytest.mark.parametrize("competing", ["progress", "map"])
+def test_background_repair_never_replaces_newer_work(workspace, monkeypatch, batch_size, competing):
+    engine, project, root = workspace
+    recovery, options, _, _ = open_recovery(workspace)
+    (root / "second.py").write_text("pass\n")
+    original = engine.read_bytes
+    durable = {}
+
+    def read(*args, **kwargs):
+        # Complete another legitimate batch after the recovery's precheck.
+        if not durable:
+            monkeypatch.setattr(engine, "read_bytes", original)
+            durable.update(
+                knowledge.build(engine, project, {"batch_size": 1 if competing == "progress" else 2_000})
+            )
+            monkeypatch.setattr(engine, "read_bytes", read)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "read_bytes", read)
+    with pytest.raises(DevError) as error:
+        knowledge_refresh.build(engine, recovery, {**options, "batch_size": batch_size})
+    assert error.value.code == "KNOWLEDGE_CURSOR_CONFLICT"
+    current_key = knowledge.identity(engine, recovery)[2]
+    if competing == "map":
+        assert knowledge.load(engine, current_key)["revision"] == durable["revision"]
+    else:
+        assert engine.journal.db.execute(
+            "SELECT cursor FROM knowledge_build_progress WHERE map_key=?", (current_key,)
+        ).fetchone()[0] == durable["cursor"]

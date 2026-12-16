@@ -584,6 +584,7 @@
     "shared/core_contracts.py",
     "shared/core_output_schemas.py",
     "shared/crypto.py",
+    "shared/delivery_telemetry.py",
     "shared/dot_consumer_contracts.py",
     "shared/dot_mailbox_contracts.py",
     "shared/execution_policy.py",

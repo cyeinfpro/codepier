@@ -18,6 +18,12 @@ Hub 重启恢复同一登记、代次、在途 operation ID 和提交幂等键�
 
 自动增量刷新要求当前根目录身份已有地图或具有精确的构建 cursor。符合条件的写入可为当前授权映射登记首次完整生成。已登记任务按原映射和代次运行，映射发生变化时暂停。分批进度、扫描路径和排除范围在 Hub/Agent 重启后保留；设备忙或离线不会丢失续建位置。building 状态不更新最近完整成功时间。
 
+### 旧续建位置不能继续时
+
+自动刷新没有获得原游标对应的进度时，先核对原操作确实失败。Hub 可以按原登记、原授权和原扫描范围调度一次带旧游标的有界恢复；不把它当作原调用的传输重试。支持该流程的 Agent 仅在当前目录身份下**既无已发布地图，也无其他构建进度**时重建，保存和发布仍核对当前目录身份与进度。其他批次抢先保存时，本次停止，不替换它。旧版 Agent 会保留原来的游标冲突行为，Hub 在一次恢复尝试失败后暂停并显示真实原因。旧目录下的地图与进度不会删除；无需重传项目文件。
+
+没有确定结果、身份或范围已变化、进度损坏、超预算时，不用新编号盲目恢复。状态可显示 `recovering_cursor`，前一次刷新成功时间仍只表示当时完成的地图。
+
 ## 控制与状态
 
 使用新的幂等键显式生成：
@@ -27,7 +33,7 @@ Hub 重启恢复同一登记、代次、在途 operation ID 和提交幂等键�
 - `args: {"auto_refresh": null}`：仅生成，保留现有维护设置。
 - `args: {"incremental": true}`：对已有地图使用有界增量优化，仍受完整复核周期限制。一般无需手动指定。
 
-正常生成/查询回执附带 `auto_refresh` 状态：`initializing`、`building`、`watching`、`submitting`、`refreshing`、`offline`、`deferred_busy`、`backoff`、`paused`、`needs_review`、`initial_build_failed` 或 `disabled`，以及下一次检查、最近成功、错误码。状态为调度状态，不是全仓源码已核验最新的证明。打开项目时，具备生成权限的连接可在停用或异常状态下看到恢复入口。返回 pending 时仍用原 operation ID 查询，不重新提交；独立 job 回执不一定带该调度状态。
+正常生成/查询回执附带 `auto_refresh` 状态：`initializing`、`building`、`watching`、`submitting`、`refreshing`、`offline`、`deferred_busy`、`backoff`、`recovering_cursor`、`paused`、`needs_review`、`initial_build_failed` 或 `disabled`，以及下一次检查、最近成功、错误码。状态为调度状态，不是全仓源码已核验最新的证明。打开项目时，具备生成权限的连接可在停用或异常状态下看到恢复入口。返回 pending 时仍用原 operation ID 查询，不重新提交；独立 job 回执不一定带该调度状态。
 
 只读查询不创建登记、缓存或表，不触发任何刷新，不能开启或恢复维护。后台数据库表由 Hub 生命周期或写操作创建。
 

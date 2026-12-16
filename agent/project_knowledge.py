@@ -391,7 +391,7 @@ def relations(entry, paths):
     return sorted({p for p in candidates if p in paths and p != entry["path"]})[:16]
 
 
-def build(engine, project, args, *, reuse=None):
+def _prepare_build(engine, project, args):
     root, owner, key = identity(engine, project, True)
     previous = load(engine, key, repair=True)
     base = previous["revision"] if previous else "new"
@@ -406,10 +406,29 @@ def build(engine, project, args, *, reuse=None):
     if not 0 <= limit <= 100000:
         raise DevError("KNOWLEDGE_LIMIT", "max_files 须为 0（不限总数）或 1–100000")
     cursor = args.get("cursor", "")
+    recover = bool(
+        cursor
+        and project.get("_knowledge_maintenance") is True
+        and args.get("incremental") is False
+        and args.get("expected_revision") == "new"
+    )
+    if recover:
+        with engine.journal.lock:
+            batches.assert_recovery_available(engine.journal.db, key)
+        cursor = ""
     state = (
         batches.load(engine, key, cursor, args, base)
         if cursor
         else batches.start(engine, root, args, base)
+    )
+    return root, owner, key, previous, base, limit, cursor, recover, state
+
+
+def build(engine, project, args, *, reuse=None):
+    from agent import knowledge_batches as batches
+
+    root, owner, key, previous, base, limit, cursor, recover, state = _prepare_build(
+        engine, project, args
     )
     old = {item["path"]: item for item in previous["payload"]["entries"]} if previous else {}
     entries, skipped = state["entries"], state["skipped"]
@@ -486,7 +505,7 @@ def build(engine, project, args, *, reuse=None):
         if identity(engine, project, True)[2] != key:
             raise DevError("KNOWLEDGE_CONFLICT", "项目根目录发生变化；未保存构建进度", 409)
         state.update(changed=changed, reused=reused)
-        next_cursor = batches.save(engine, key, state, cursor)
+        next_cursor = batches.save(engine, key, state, cursor, require_absent=recover)
         return {
             "state": "building",
             "revision": base,
@@ -552,6 +571,8 @@ def build(engine, project, args, *, reuse=None):
         db.execute(
             "CREATE TABLE IF NOT EXISTS project_knowledge (map_key TEXT PRIMARY KEY, project_id TEXT NOT NULL, revision TEXT NOT NULL, payload TEXT NOT NULL, updated REAL NOT NULL)"
         )
+        if recover:
+            batches.assert_recovery_available(db, key)
         if base == "new":
             result = db.execute(
                 "INSERT OR IGNORE INTO project_knowledge VALUES (?,?,?,?,?)",

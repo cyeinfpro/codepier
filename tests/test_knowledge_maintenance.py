@@ -675,3 +675,100 @@ def test_auto_maintenance_keeps_unreadable_success_receipt_for_review(runtime, m
     assert instance.knowledge_maintenance.prepare(identifier) is None
     status = instance.knowledge_maintenance.status(project, {})
     assert status['state'] == 'needs_review' and status['operation_id'] == initial
+
+
+def fail_build(instance, operation, code):
+    from hub.operation_history import seal
+
+    receipt = {"ok": False, "error": {"code": code, "message": "private diagnostic"}}
+    instance.store.execute(
+        "UPDATE operations SET state='failed',result=? WHERE id=?",
+        (seal(instance.store, json.dumps(receipt)), operation),
+    )
+
+
+def finish_batch(instance, operation, cursor):
+    from hub.operation_history import seal
+
+    receipt = {"ok": True, "data": {"state": "building", "cursor": cursor}}
+    instance.store.execute(
+        "UPDATE operations SET state='succeeded',result=? WHERE id=?",
+        (seal(instance.store, json.dumps(receipt)), operation),
+    )
+
+
+@pytest.mark.parametrize("second_error", ["KNOWLEDGE_CURSOR_CONFLICT", "AGENT_ERROR"])
+def test_cursor_repair_preserves_original_key_then_pauses(runtime, monkeypatch, second_error):
+    instance, principal = runtime
+    stale_cursor = "a" * 64
+    operation, identifier, _, _ = register(runtime)
+    finish_batch(instance, operation, stale_cursor)
+    due(instance)
+    monkeypatch.setattr(instance, "online", lambda _: True)
+    args, project, caller, guard = instance.knowledge_maintenance.prepare(identifier)
+    refresh, _ = instance._admit_operation(BUILD, args, project, principal, True, guard)
+    fail_build(instance, refresh, "KNOWLEDGE_CURSOR_CONFLICT")
+
+    due(instance)
+    assert instance.knowledge_maintenance.prepare(identifier) is None
+    assert instance.knowledge_maintenance.status(project, {})["state"] == "recovering_cursor"
+    # Do not discard the old cursor, nor lose the budget on restart.
+    instance.knowledge_maintenance = KnowledgeMaintenance(instance)
+    repair, project, caller, guard = instance.knowledge_maintenance.prepare(identifier)
+    assert repair["cursor"] == stale_cursor
+    assert repair["expected_revision"] == "new" and not repair["incremental"]
+    assert repair["idempotency_key"] != args["idempotency_key"]
+    retry, _ = instance._admit_operation(BUILD, repair, project, principal, True, guard)
+    fail_build(instance, retry, second_error)
+    due(instance)
+    assert instance.knowledge_maintenance.prepare(identifier) is None
+    status = instance.knowledge_maintenance.status(project, {})
+    assert status["state"] == "needs_review" and not status["enabled"]
+    assert status["operation_id"] == retry
+    assert status["last_error"] in {"KNOWLEDGE_CURSOR_CONFLICT", "KNOWLEDGE_RECOVERY_UNCONFIRMED"}
+    assert "private diagnostic" not in json.dumps(status)
+    due(instance)
+    assert instance.knowledge_maintenance.due() == []
+    assert instance.store.one("SELECT count(*) AS n FROM operations")["n"] == 3
+
+
+def test_cursor_repair_continuation_and_success_clear_pending_plan(runtime, monkeypatch):
+    instance, principal = runtime
+    old, identifier, _, project = register(runtime)
+    finish_batch(instance, old, "a" * 64)
+    monkeypatch.setattr(instance, "online", lambda _: True)
+    due(instance)
+    args, _, _, guard = instance.knowledge_maintenance.prepare(identifier)
+    refresh, _ = instance._admit_operation(BUILD, args, project, principal, True, guard)
+    fail_build(instance, refresh, "KNOWLEDGE_CURSOR_CONFLICT")
+    due(instance)
+    assert instance.knowledge_maintenance.prepare(identifier) is None
+    args, _, _, guard = instance.knowledge_maintenance.prepare(identifier)
+    recovery, _ = instance._admit_operation(BUILD, args, project, principal, True, guard)
+    finish_batch(instance, recovery, "b" * 64)
+    due(instance)
+    args, _, _, guard = instance.knowledge_maintenance.prepare(identifier)
+    assert args["cursor"] == "b" * 64 and not args["expected_revision"] and args["incremental"]
+    continuation, _ = instance._admit_operation(BUILD, args, project, principal, True, guard)
+    succeed(instance, continuation)
+    due(instance)
+    args, _, _, _ = instance.knowledge_maintenance.prepare(identifier)
+    assert not args["cursor"] and not args["expected_revision"] and args["incremental"]
+    options = json.loads(instance.store.one("SELECT build_options FROM knowledge_maintenance")["build_options"])
+    assert "_cursor_recovery_pending" not in options
+    assert "_cursor_recovery_attempted" not in options
+
+
+@pytest.mark.parametrize("state", ["submitting", "refreshing", "building", "recovering_cursor"])
+def test_auto_enrollment_never_evicts_an_in_flight_registration(runtime, monkeypatch, state):
+    from hub import knowledge_maintenance
+
+    instance, _ = runtime
+    _, identifier, _, _ = register(runtime)
+    monkeypatch.setattr(knowledge_maintenance, "MAX_DEVICE_RECORDS", 1)
+    instance.store.execute(
+        "UPDATE knowledge_maintenance SET origin='auto',state=?,cursor=?,pending_key='original'",
+        (state, "a" * 64),
+    )
+    assert not instance.knowledge_maintenance._make_room("dev", "different-root", existing=False)
+    assert instance.store.one("SELECT id FROM knowledge_maintenance")["id"] == identifier

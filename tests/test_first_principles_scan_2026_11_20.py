@@ -22,21 +22,21 @@ ROOT = Path(__file__).resolve().parents[1]
 # ISS-01 ------------------------------------------------------------------
 def test_unified_wait_budget_bounds_first_round_and_total(monkeypatch):
     from hub import unified_tools as ut
-    from hub.runtime import call_wait_budget
+    from hub.runtime import call_wait_deadline
     from shared.unified_contracts import Plan
 
     seen = []
 
     class FakeRuntime:
         async def invoke(self, tool, args, principal):
-            seen.append(call_wait_budget.get())
+            seen.append(call_wait_deadline.get() - __import__("time").monotonic())
             return {"pending": True, "operation_id": "op"}
 
     plan = Plan("act", "exec", "", "exec", {"command": "true"}, wait=0)
     value, tool, _ = asyncio.run(ut.execute(FakeRuntime(), plan, None))
     # wait=0 caps the first dispatch round at zero and never starts a second wait.
-    assert seen == [0.0] and value["pending"] and tool == "exec"
-    assert call_wait_budget.get() is None
+    assert len(seen) == 1 and seen[0] <= 0 and value["pending"] and tool == "exec"
+    assert call_wait_deadline.get() is None
 
 
 def test_unified_second_wait_deducts_time_already_spent():

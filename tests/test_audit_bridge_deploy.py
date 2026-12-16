@@ -107,7 +107,7 @@ def test_202_response_cannot_silently_drop_request():
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(ValueError):
-            bridge.forward(client, "http://fixture", {"id": 1}, {}, sleep=lambda _: None)
+            bridge.forward(client, "http://fixture", {"id": 1, "method": "ping"}, {}, sleep=lambda _: None)
     assert len(calls) == 6
 
 
@@ -151,7 +151,7 @@ def test_sleep_reaching_deadline_does_not_make_another_http_attempt():
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(httpx.HTTPStatusError):
-            bridge.forward(client, "http://fixture", {"id": 1}, {}, retry_seconds=1,
+            bridge.forward(client, "http://fixture", {"id": 1, "method": "ping"}, {}, retry_seconds=1,
                            sleep=sleep, clock=lambda: now[0])
     assert len(calls) == 1 and now[0] == 1
 
@@ -282,7 +282,10 @@ def test_agent_installer_resolves_inputs_from_callers_directory(tmp_path, pairin
     (checkout / ".venv/bin").mkdir(parents=True)
     shutil.copy(BASE / "deploy/install-agent.sh", checkout / "deploy/install-agent.sh")
     fake_python = checkout / ".venv/bin/python"
-    fake_python.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" >> \"$PYTHON_LOG\"\n")
+    fake_python.write_text(
+        "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" >> \"$PYTHON_LOG\"\n"
+        "if [[ \"${1:-}\" == -c && \"${2:-}\" == *_base_executable* ]]; then printf '%s\\n' \"$0\"; fi\n"
+    )
     fake_python.chmod(0o700)
     caller = tmp_path / "caller"
     caller.mkdir()
@@ -295,3 +298,44 @@ def test_agent_installer_resolves_inputs_from_callers_directory(tmp_path, pairin
     assert arguments[-6:] == ["--pairing-file", pairing if pairing.startswith("~") else str(caller / pairing),
                               "--allow", root if root.startswith("~") else str(caller / root),
                               "--shell", "full"]
+
+
+def test_unkeyed_remote_write_with_incomplete_reply_is_never_replayed():
+    calls = []
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "remote_example__persist", "arguments": {"value": 1}}}
+
+    def handler(probe):
+        calls.append(probe)
+        # The same application action may already have committed.
+        return httpx.Response(200, json={"bad_fixture": "incomplete"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(bridge.UnconfirmedRequest):
+            bridge.forward(client, "http://fixture", request, {}, sleep=lambda _: None)
+    assert len(calls) == 1
+
+
+def test_sse_yields_matched_progress_before_the_final_multiline_response():
+    seen = []
+
+    class Responses(httpx.SyncByteStream):
+        def __iter__(self):
+            yield (
+                b'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress",'
+                b'"params":{"progressToken":17,"progress":1}}\n\n'
+            )
+            assert len(seen) == 1
+            yield b'data: {"jsonrpc":"2.0","id":7,\ndata: "result":{"done":true}}\n\n'
+            raise AssertionError("Must return and close after the final SSE response")
+
+    request = {
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": "read", "_meta": {"progressToken": 17}},
+    }
+    with httpx.Client(transport=httpx.MockTransport(
+        lambda _: httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=Responses())
+    )) as client:
+        result = bridge.forward(client, "http://fixture", request, {}, on_progress=seen.append)
+    assert result["result"] == {"done": True}
+    assert seen[0]["params"]["progress"] == 1

@@ -9,6 +9,7 @@ from shared.contracts import TOOLS, tool_definitions
 from shared.core_contracts import CORE_TOOLS
 from shared.util import DevError
 from shared.computer_diagnostics import COMPUTER_STAGES, safe_detail
+from shared.delivery_telemetry import RECEIPT_FIELDS, safe_receipt_detail
 from shared.scheduler_config import QUEUE_REASONS, safe_queue_detail
 from shared.ssh_diagnostics import SSH_STAGES, safe_ssh_detail
 from shared.process_diagnostics import PROCESS_STAGES, safe_process_detail
@@ -16,7 +17,8 @@ from shared.process_diagnostics import PROCESS_STAGES, safe_process_detail
 LABELS = {
     "hub_received": "Hub 已接收",
     "dispatched": "已投递设备",
-    "accepted": "Agent 已接收",
+    "registered": "Agent 已登记",
+    "accepted": "Agent 已尝试发出接收回执",
     "waiting_resource": "等待共享文件或服务",
     "waiting_project": "等待项目读写锁",
     "waiting_worker": "等待本机执行槽",
@@ -33,6 +35,8 @@ AGENT_STAGES = set(LABELS) - {"hub_received", "dispatched", "hub_completed"}
 
 
 def event_detail(stage, detail):
+    if stage in RECEIPT_FIELDS:
+        return safe_receipt_detail(stage, detail)
     if stage in PROCESS_STAGES:
         return safe_process_detail(detail)
     if stage in SSH_STAGES:

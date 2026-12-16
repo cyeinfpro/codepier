@@ -236,12 +236,17 @@ class TaskService:
                 body["statusMessage"] = "Original execution is " + operation["state"] + "."
             return body
 
-    async def call(self, method, identifier, principal):
-        before = await self.store.run(self.get, identifier, principal)
-        if method == "tasks/cancel" and before["status"] == "working":
-            # Reuse existing execute checks and honest cooperative cancellation.
-            await self.runtime.cancel(identifier, principal)
-        after = await self.store.run(self.get, identifier, principal)
-        # No input requests are ever issued in this exec-only version. Unknown
-        # inputResponses are ignored as required; they grant no new authority.
-        return after if method == "tasks/get" else {}
+    async def call(self, method, identifier, principal, *, presentation=None, reauthenticate=None):
+        if method == "tasks/cancel":
+            row, operation = await self.store.run_read(self._binding, identifier, principal)
+            if row["terminal_operation"] is None and operation["state"] not in TERMINAL:
+                # Reuse existing execute checks and honest cooperative cancellation.
+                await self.runtime.cancel(identifier, principal)
+        if reauthenticate is not None:
+            principal = await reauthenticate()
+        if method == "tasks/get":
+            return await self.store.run(self.get, identifier, principal, presentation=presentation)
+        # Acknowledgments reveal no snapshot, but still require a live binding.
+        # No input requests are issued in this exec-only version.
+        await self.store.run_read(self._binding, identifier, principal)
+        return {}

@@ -48,6 +48,7 @@ KINDS = (
 )
 SLOW_MS = 1000.0
 CONNECTION_EVENTS = ("connected", "replaced", "disconnected")
+RECEIPT_KINDS = frozenset({"accepted", "started", "status", "result"})
 
 
 def classify(prepared, *, attempts=None, offline=False):
@@ -133,6 +134,7 @@ class DeliveryMetrics:
         self._prepared = self._prepared_peak = 0
         self._prepared_bytes = self._prepared_peak_bytes = 0
         self._connections = dict.fromkeys(CONNECTION_EVENTS, 0)
+        self._receipts = {}
         self.refill_errors = 0
         self.since = time.time()
 
@@ -207,6 +209,16 @@ class DeliveryMetrics:
             self._prepared -= 1
             self._prepared_bytes -= size
 
+    def receipt(self, kind, unpack_ms, queue_ms, run_ms):
+        if kind in RECEIPT_KINDS:
+            with self._lock:
+                if kind not in self._receipts:
+                    self._receipts[kind] = tuple(deque(maxlen=self._limit) for _ in range(3))
+                for samples, value in zip(
+                    self._receipts[kind], (unpack_ms, queue_ms, run_ms), strict=True
+                ):
+                    samples.append(value)
+
     def connection(self, kind):
         if kind in CONNECTION_EVENTS:
             with self._lock:
@@ -226,6 +238,7 @@ class DeliveryMetrics:
         with self._lock:
             stages = {key: tuple(values) for key, values in self._stages.items()}
             counts = dict(self._counts)
+            receipts = {key: tuple(map(tuple, values)) for key, values in self._receipts.items()}
             connections = dict(self._connections)
             rounds, select_ms = tuple(self._rounds), tuple(self._select_ms)
             items, age = tuple(self._batch_items), tuple(self._batch_age)
@@ -263,6 +276,15 @@ class DeliveryMetrics:
             "slow_threshold_ms": self.slow_ms,
             "counts": counts,
             "connection_events": connections,
+            "receipt_stages_ms": {
+                kind: {
+                    name: {**_summary(values), "count": len(values)}
+                    for name, values in zip(
+                        ("unpack", "store_queue", "store_run"), series, strict=True
+                    )
+                }
+                for kind, series in receipts.items()
+            },
             "stages_ms": summaries,
             "rounds": {
                 "count": len(rounds),
