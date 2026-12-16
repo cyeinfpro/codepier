@@ -324,8 +324,19 @@ def _expanded_schema(schema):
 
 
 def _validation_fingerprint(schema):
-    """Normalize only annotation/default syntax, never field constraints."""
+    """Compare assertion semantics, retaining every applicable constraint."""
     import json
+    # Draft 2020-12 Core 7.6.1 and Validation 6.1–6.5: typed assertions
+    # are inert on other instance types; enum/const assert literal equality.
+    numeric = ('minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf')
+    nullable_assertions = {
+        'string': ('minLength', 'maxLength', 'pattern'),
+        'integer': numeric,
+        'number': numeric,
+        'object': ('properties', 'required', 'minProperties', 'maxProperties', 'additionalProperties'),
+        'array': ('items', 'minItems', 'maxItems', 'uniqueItems'),
+    }
+
     def normalize(node):
         if isinstance(node, list):
             return [normalize(value) for value in node]
@@ -347,18 +358,24 @@ def _validation_fingerprint(schema):
             result.pop('additionalProperties')
         if result.get('required') == []:
             result.pop('required')
-        # Independently expand type-array shorthand into the verbose union;
-        # do not call factor or reproduce its constraint-hoisting algorithm.
+        if result.get('type') == 'string':
+            values = result.get('enum')
+            if isinstance(result.get('const'), str) or (
+                isinstance(values, list) and values and all(isinstance(v, str) for v in values)
+            ):
+                result.pop('type')
+        # Expand shorthand in the comparison only. Keep each nullable
+        # type-specific assertion within the branch where it applies.
         types = result.get('type')
         if isinstance(types, list) and types and 'anyOf' not in result:
             constraints = {}
-            if set(types) == {'string', 'null'}:
-                for keyword in ('minLength', 'maxLength', 'pattern'):
-                    if keyword in result:
-                        constraints[keyword] = result.pop(keyword)
+            typed = None
+            if len(types) == 2 and 'null' in types:
+                typed = next((t for t in types if t != 'null'), None)
+                constraints = {k: result.pop(k) for k in nullable_assertions.get(typed, ()) if k in result}
             result.pop('type')
             result['anyOf'] = [
-                {'type': kind, **(constraints if kind == 'string' else {})}
+                {'type': kind, **(constraints if kind == typed else {})}
                 for kind in types]
         return result
     return json.dumps(normalize(_expanded_schema(schema)), sort_keys=True, separators=(',', ':'))
@@ -371,6 +388,48 @@ def test_catalog_input_references_preserve_complete_model_constraints():
         assert _validation_fingerprint(original) == _validation_fingerprint(advertised), item['name']
         Draft202012Validator.check_schema(advertised)
         Draft202012Validator.check_schema(_expanded_schema(item['outputSchema']))
+
+
+@pytest.mark.parametrize(("verbose", "compact", "changed", "samples"), [
+    (
+        {"type": "string", "enum": ["short", "long"]},
+        {"enum": ["short", "long"]},
+        {"enum": ["short", True]},
+        ["short", "long", True, None, "other"],
+    ),
+    (
+        {"type": "string", "const": "list"},
+        {"const": "list"},
+        {"const": "open"},
+        ["list", "open", 1, None],
+    ),
+    (
+        {"anyOf": [{"type": "integer", "minimum": 0, "maximum": 9}, {"type": "null"}]},
+        {"type": ["integer", "null"], "minimum": 0, "maximum": 9},
+        {"type": ["integer", "null"], "minimum": 0},
+        [0, 9, 10, -1, 0.5, None, True],
+    ),
+    (
+        {"anyOf": [{"type": "object", "properties": {"path": {"type": "string"}},
+                    "required": ["path"], "additionalProperties": False}, {"type": "null"}]},
+        {"type": ["object", "null"], "properties": {"path": {"type": "string"}},
+         "required": ["path"], "additionalProperties": False},
+        {"type": ["object", "null"], "properties": {"path": {"type": "string"}},
+         "required": ["path"]},
+        [None, 1, {}, {"path": "report.md"}, {"path": 7}, {"path": "report.md", "extra": True}],
+    ),
+])
+def test_input_fingerprint_keeps_nullable_and_literal_boundaries(verbose, compact, changed, samples):
+    def decisions(schema):
+        validator = Draft202012Validator(schema)
+        return [validator.is_valid(value) for value in samples]
+
+    expected = decisions(verbose)
+    assert set(expected) == {False, True}
+    assert decisions(compact) == expected
+    assert decisions(changed) != expected
+    assert _validation_fingerprint(verbose) == _validation_fingerprint(compact)
+    assert _validation_fingerprint(verbose) != _validation_fingerprint(changed)
 
 
 def test_lean_schema_preserves_types_and_additive_fields():
