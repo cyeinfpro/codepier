@@ -150,13 +150,28 @@ def test_large_collection_has_linear_node_parsing_budget():
     assert CountedNode.splits <= 3 * len(nodes)
 
 
+# Independent of the planner's allowlist: a missing real case must break this fixture.
+RESOURCE_CASES = (
+    'tests/test_hub_adaptive_admission_stack.py::test_real_128_waiting_burst_other_project_cancel_restart_and_exact_drain',
+    'tests/test_ssh_terminal_parallel.py::test_sixteen_real_sessions_keep_slow_consumer_isolated',
+)
+
+
+def resource_collection():
+    from scripts.regression_plan import LONG_NODEIDS
+    nodes = NODES + list(RESOURCE_CASES) + sorted(LONG_NODEIDS)
+    markers = MARKERS | {node: ['resource_regression', 'serial_regression', 'integration']
+                         for node in RESOURCE_CASES}
+    return nodes, markers
+
+
 def resource_reports():
-    from scripts.regression_plan import LONG_NODEIDS, RELEASE_SHARDS, RESOURCE_LAYOUT, RESOURCE_NODEIDS
-    nodes = NODES + sorted(RESOURCE_NODEIDS) + sorted(LONG_NODEIDS)
-    markers = MARKERS | {node: ['resource_regression', 'serial_regression'] for node in RESOURCE_NODEIDS}
+    from scripts.regression_plan import RELEASE_SHARDS, RESOURCE_LAYOUT, batch_jobs
+    nodes, markers = resource_collection()
     result = []
     for index in range(RELEASE_SHARDS):
         jobs = plan_jobs(nodes, markers, shard_index=index, shard_count=RELEASE_SHARDS, resource_shard=True)
+        jobs = batch_jobs(jobs, markers)
         result.append({'layout': RESOURCE_LAYOUT, 'shard': {'index': index, 'count': RELEASE_SHARDS},
                        'full_collection': nodes, 'collection_sha256': fingerprint(nodes),
                        'source_inventory_sha256': 'source-fixture', 'verified': True,
@@ -167,52 +182,94 @@ def resource_reports():
 def test_resource_shard_is_exactly_once_and_has_no_preceding_jobs():
     from scripts.regression_plan import LONG_NODEIDS, RESOURCE_NODEIDS
     reports = resource_reports()
+    assert RESOURCE_NODEIDS == set(RESOURCE_CASES)
+    assert sorted(node for report in reports[:4] for node in report['outcomes']) == sorted(NODES)
     assert set(reports[4]['outcomes']) == RESOURCE_NODEIDS
     assert all(not set(report['outcomes']) & RESOURCE_NODEIDS for report in reports[:4])
     assert set(reports[5]['outcomes']) == LONG_NODEIDS
     assert merge_summaries(reports)['collected'] == len(NODES) + len(RESOURCE_NODEIDS) + len(LONG_NODEIDS)
 
 
-@pytest.mark.parametrize('problem', ['missing_marker', 'missing_test', 'extra_marked', 'extra_in_module', 'wrong_count'])
-def test_resource_layout_rejects_silent_collection_drift(problem):
-    from scripts.regression_plan import RESOURCE_NODEIDS
-    resource = next(iter(RESOURCE_NODEIDS))
-    from scripts.regression_plan import LONG_NODEIDS, RELEASE_SHARDS
-    nodes = NODES + [resource] + sorted(LONG_NODEIDS)
-    markers = MARKERS | {resource: ['resource_regression']}
-    count = RELEASE_SHARDS
+@pytest.mark.parametrize('serial_marker', [True, False])
+def test_release_resource_processes_are_separate_and_exclusive(serial_marker):
+    from scripts.regression_plan import RELEASE_SHARDS, batch_jobs
+    nodes, markers = resource_collection()
+    if not serial_marker:
+        for resource in RESOURCE_CASES:
+            markers[resource].remove('serial_regression')
+    jobs = batch_jobs(plan_jobs(nodes, markers, shard_index=4, shard_count=RELEASE_SHARDS,
+                                resource_shard=True), markers)
+    assert [job['nodeids'] for job in jobs] == [[node] for node in RESOURCE_CASES]
+    assert len({job['name'] for job in jobs}) == len(RESOURCE_CASES)
+    for job in jobs:
+        assert job['exclusive'] and not job['limited']
+        assert job['selectors'] == [job['nodeids'][0].split('::')[0]]
+
+
+@pytest.mark.parametrize('resource', RESOURCE_CASES, ids=['hub-128', 'terminal-16'])
+@pytest.mark.parametrize('problem', ['missing_marker', 'missing_test', 'extra_in_module'])
+def test_resource_layout_rejects_silent_collection_drift(problem, resource):
+    from scripts.regression_plan import RELEASE_SHARDS
+    nodes, markers = resource_collection()
     if problem == 'missing_marker':
-        markers.pop(resource)
+        markers[resource].remove('resource_regression')
     elif problem == 'missing_test':
         nodes.remove(resource)
-    elif problem == 'extra_marked':
-        markers[NODES[0]] = ['resource_regression']
-    elif problem == 'extra_in_module':
+    else:
         nodes.append(resource.split('::')[0] + '::test_unregistered')
+    with pytest.raises(ValueError, match='Resource test'):
+        plan_jobs(nodes, markers, shard_count=RELEASE_SHARDS, resource_shard=True)
+
+
+@pytest.mark.parametrize('problem', ['extra_marked', 'wrong_count'])
+def test_resource_layout_rejects_unknown_workload_or_shard_count(problem):
+    from scripts.regression_plan import RELEASE_SHARDS
+    nodes, markers = resource_collection()
+    count = RELEASE_SHARDS
+    if problem == 'extra_marked':
+        markers[NODES[0]] = ['resource_regression']
     else:
         count = 4
     with pytest.raises(ValueError):
         plan_jobs(nodes, markers, shard_count=count, resource_shard=True)
 
 
-@pytest.mark.parametrize('problem', ['missing_shard', 'duplicate_shard', 'missing_case', 'duplicate_case',
-                                    'misplaced_resource', 'layout_mixed', 'failed_resource'])
-def test_resource_merge_rejects_incomplete_or_misplaced_evidence(problem):
-    from scripts.regression_plan import LONG_NODEIDS, RESOURCE_NODEIDS
+@pytest.mark.parametrize('node', RESOURCE_CASES, ids=['hub-128', 'terminal-16'])
+@pytest.mark.parametrize('problem', ['missing_case', 'duplicate_case', 'misplaced_resource',
+                                     'skipped_case', 'missing_from_collection'])
+def test_resource_merge_requires_each_passing_case_in_its_own_shard(problem, node):
     reports = resource_reports()
-    node = next(iter(RESOURCE_NODEIDS))
-    if problem == 'missing_shard':
-        reports.pop()
-    elif problem == 'duplicate_shard':
-        reports[4]['shard']['index'] = 0
-    elif problem == 'missing_case':
-        reports[4]['outcomes'].clear()
+    if problem == 'missing_case':
+        reports[4]['outcomes'].pop(node)
     elif problem == 'duplicate_case':
         reports[0]['outcomes'][node] = 'passed'
     elif problem == 'misplaced_resource':
         reports[0]['outcomes'][node] = reports[4]['outcomes'].pop(node)
+    elif problem == 'skipped_case':
+        reports[4]['outcomes'][node] = 'skipped'
+    else:
+        reports[4]['outcomes'].pop(node)
+        for report in reports:
+            report['full_collection'] = [case for case in report['full_collection'] if case != node]
+            report['collection_sha256'] = fingerprint(report['full_collection'])
+    with pytest.raises(ValueError):
+        merge_summaries(reports)
+
+
+@pytest.mark.parametrize('problem', ['missing_shard', 'duplicate_shard', 'empty_resource', 'layout_mixed',
+                                     'different_source', 'failed_resource'])
+def test_resource_merge_rejects_incomplete_or_misplaced_evidence(problem):
+    reports = resource_reports()
+    if problem == 'missing_shard':
+        reports.pop()
+    elif problem == 'duplicate_shard':
+        reports[4]['shard']['index'] = 0
+    elif problem == 'empty_resource':
+        reports[4]['outcomes'].clear()
     elif problem == 'layout_mixed':
         reports[4]['layout'] = 'ordinary'
+    elif problem == 'different_source':
+        reports[4]['source_inventory_sha256'] = 'another-source'
     else:
         reports[4]['verified'] = False
     with pytest.raises(ValueError):

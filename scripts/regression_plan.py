@@ -35,6 +35,7 @@ LONG_NODEIDS = frozenset(
 RESOURCE_NODEIDS = frozenset(
     {
         "tests/test_hub_adaptive_admission_stack.py::test_real_128_waiting_burst_other_project_cancel_restart_and_exact_drain",
+        "tests/test_ssh_terminal_parallel.py::test_sixteen_real_sessions_keep_slow_consumer_isolated",
     }
 )
 
@@ -93,7 +94,12 @@ def plan_jobs(nodeids, markers=None, *, shard_index=0, shard_count=1, resource_s
         full_module = by_module[module]
         selectors = [module] if selected == full_module else selected
         marker_names = {marker for nodeid in selected for marker in markers.get(nodeid, [])}
-        exclusive = "serial_regression" in marker_names
+        # A dedicated runner is still shared by multiple resource processes.
+        # Never let them overlap in the integration pool, even if a test drops
+        # its redundant serial marker.
+        exclusive = "serial_regression" in marker_names or (
+            resource_shard and "resource_regression" in marker_names
+        )
         limited = not exclusive and bool(marker_names & {"browser", "integration"})
         jobs.append(
             {

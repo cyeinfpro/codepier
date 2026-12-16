@@ -109,12 +109,13 @@ def reports(tmp_path):
              'source_inventory_sha256': 'd' * 64, 'commit_binding_verified': True,
              'post_regression_source_verified': True}
     paths = []
+    shards = [[node] for node in nodes[:4]] + [sorted(RESOURCE_NODEIDS), sorted(LONG_NODEIDS)]
     for i in range(RELEASE_SHARDS):
         directory = tmp_path / str(i)
         directory.mkdir()
         summary = {'verified': True, 'layout': RESOURCE_LAYOUT, 'shard': {'index': i, 'count': RELEASE_SHARDS}, 'full_collection': nodes,
                    'collection_sha256': fingerprint(nodes), 'source_inventory_sha256': fingerprint(source),
-                   'outcomes': {node: 'passed' for node in (sorted(LONG_NODEIDS) if i == 5 else [nodes[i]])}}
+                   'outcomes': {node: 'passed' for node in shards[i]}}
         path = directory / 'summary.json'
         for name, value in [('summary.json', summary), ('archive-proof.json', proof),
                             ('source-before.json', source), ('source-after.json', source)]:
@@ -168,21 +169,33 @@ def test_workflow_preserves_matrix_and_runs_extracted_source():
         assert fragment in workflow
 
 
-@pytest.mark.parametrize('change', ['old_layout', 'resource_missing', 'resource_misplaced', 'extra_resource'])
+@pytest.mark.parametrize('change', ['old_layout', 'resource_missing', 'extra_resource'])
 def test_release_requires_dedicated_resource_execution(tmp_path, change):
     paths, commit = reports(tmp_path)
-    resource = next(iter(RESOURCE_NODEIDS))
     data = [json.loads(path.read_text()) for path in paths]
     if change == 'old_layout':
         for value in data:
             value['layout'] = 'ordinary'
     elif change == 'resource_missing':
         data[4]['outcomes'].clear()
-    elif change == 'resource_misplaced':
-        data[0]['outcomes'][resource] = data[4]['outcomes'].pop(resource)
     else:
         data[4]['outcomes']['tests/test_other.py::test_extra'] = 'passed'
     for path, value in zip(paths, data):
         acceptance.write_json(path, value)
     with pytest.raises(ValueError):
+        acceptance.verify_reports(paths, commit)
+
+
+@pytest.mark.parametrize('resource', sorted(RESOURCE_NODEIDS), ids=lambda node: Path(node.split('::')[0]).stem)
+@pytest.mark.parametrize('change', ['missing', 'misplaced', 'duplicate'])
+def test_archive_requires_each_resource_exactly_once(tmp_path, resource, change):
+    paths, commit = reports(tmp_path)
+    ordinary, dedicated = [json.loads(paths[index].read_text()) for index in (0, 4)]
+    if change != 'missing':
+        ordinary['outcomes'][resource] = dedicated['outcomes'][resource]
+    if change != 'duplicate':
+        dedicated['outcomes'].pop(resource)
+    acceptance.write_json(paths[0], ordinary)
+    acceptance.write_json(paths[4], dedicated)
+    with pytest.raises(ValueError, match='Dedicated tests'):
         acceptance.verify_reports(paths, commit)
