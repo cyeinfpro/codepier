@@ -526,15 +526,23 @@ def acceptance(output):
                         },
                     )
                 )
+                # Authentik's upstream browser session can refresh; a newly
+                # consented downstream MCP grant uses a single access token.
+                # Durable aliases for older clients are verified separately
+                # against their upgrade fixtures in the same CI job.
+                assert tokens["token_type"] == "Bearer" and tokens["scope"].split() == [ROLE_SCOPE]
+                assert "refresh_token" not in tokens
+                access_token = tokens["access_token"]
+                assert isinstance(access_token, str) and access_token
                 # MCP is a separate client: never rely on a human panel cookie
                 # or X-CodePier-Space header to make downstream Tokens work.
                 with httpx.Client(base_url=hub_url, timeout=30) as mcp:
-                    initialize_mcp(mcp, tokens["access_token"])
+                    initialize_mcp(mcp, access_token)
 
-                    def rpc(name, token_value=None, arguments=None):
+                    def rpc(name, arguments=None):
                         return mcp_request(
                             mcp,
-                            token_value or tokens["access_token"],
+                            access_token,
                             "tools/call",
                             {"name": name, "arguments": arguments or {}},
                         )
@@ -544,7 +552,7 @@ def acceptance(output):
                         == profiles[0]["id"]
                     )
                     passed("separate_codepier_oauth_issuer_and_explicit_dynamic_role_consent")
-                    phase = "dynamic-resource-and-refresh"
+                    phase = "dynamic-resource-without-new-authorization"
                     # Seed an offline fixture mapping, not a real directory or credential.
                     db = sqlite3.connect(hub_dir / "hub.sqlite3", timeout=30)
                     with db:
@@ -578,24 +586,29 @@ def acceptance(output):
                         "result"
                     ]["structuredContent"]["projects"]
                     assert project_id in {p["id"] for p in projects}
-                    fresh = required(
-                        alice.post(
-                            "/oauth/token",
-                            data={
-                                "grant_type": "refresh_token",
-                                "refresh_token": tokens["refresh_token"],
-                                "client_id": registration["client_id"],
+                    denied_write = required(
+                        rpc(
+                            "write",
+                            arguments={
+                                "project": "new-project",
+                                "path": "read-only-scope-check.txt",
+                                "content": "fixture only",
+                                "expected_sha256": "new",
+                                "idempotency_key": uuid.uuid4().hex,
                             },
                         )
-                    )
-                    assert fresh["refresh_token"] != tokens["refresh_token"]
+                    )["result"]
+                    assert denied_write["isError"] is True
                     assert (
-                        required(rpc("get_profile", fresh["access_token"]))["result"][
-                            "structuredContent"
-                        ]["id"]
+                        denied_write["structuredContent"]["error"]["code"] == "ROLE_POLICY_DENIED"
+                    )
+                    assert (
+                        required(rpc("get_profile"))["result"]["structuredContent"]["id"]
                         == profiles[0]["id"]
                     )
-                    passed("same_role_connection_gains_new_project_and_refresh_preserves_identity")
+                    passed(
+                        "same_read_only_access_token_gains_mapped_project_without_mutation_scope"
+                    )
                     phase = "real-group-removal"
                     ak_call("PATCH", f"core/users/{users[0][0]['pk']}/", {"groups": []})
                     with db:
@@ -606,10 +619,7 @@ def acceptance(output):
                         )
                     required(owner.post("/api/iam/oidc/reconcile"))
                     assert rpc("workspace", arguments={"operation": "list"}).status_code == 403
-                    assert (
-                        rpc("workspace", fresh["access_token"], {"operation": "list"}).status_code
-                        == 403
-                    )
+                    assert rpc("get_profile").status_code == 403
                     assert all(s["id"] != sid for s in required(alice.get("/api/iam/me"))["spaces"])
                     assert any(
                         s["id"] == sid

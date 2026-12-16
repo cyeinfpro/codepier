@@ -440,6 +440,8 @@ jobs:
           python -m venv .venv
           .venv/bin/python -m pip install --require-hashes -r requirements-dev.txt
           .venv/bin/python -m playwright install --with-deps chromium
+      - name: Check existing downstream OAuth aliases and new grant lifetime in isolation
+        run: .venv/bin/python -m pytest -q tests/test_oauth_lifetime.py
       - name: Real isolated provider, two users, OAuth consent and offboarding
         run: .venv/bin/python scripts/check_oidc_authentik.py --output dist/authentik-acceptance.json
       - name: Retain non-secret acceptance evidence
