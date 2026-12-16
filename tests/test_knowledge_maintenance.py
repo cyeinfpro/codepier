@@ -773,6 +773,62 @@ def test_cursor_repair_continuation_and_success_clear_pending_plan(runtime, monk
     assert not any(key.startswith("_") for key in json.loads(stored["build_options"]))
 
 
+@pytest.mark.parametrize(("stored", "cursor", "expected"), [
+    (1, "b" * 64, 2),
+    (1, "", 0),
+    (2, "", 0),
+    (2, "b" * 64, 2),
+    (1, "a" * 64, 1),
+    (0, "b" * 64, 0),
+])
+def test_legacy_cursor_update_preserves_upgrade_and_rollback(runtime, stored, cursor, expected):
+    instance, _ = runtime
+    _, identifier, _, _ = register(runtime)
+    instance.knowledge_maintenance.migrate()
+    instance.store.execute(
+        "UPDATE knowledge_maintenance SET cursor=?,cursor_recovery_state=? WHERE id=?",
+        ("a" * 64, stored, identifier),
+    )
+    # v1.34.16 writes the next cursor and options, not the recovery extension.
+    instance.store.execute(
+        "UPDATE knowledge_maintenance SET cursor=?,build_options=? WHERE id=?",
+        (cursor, "{}", identifier),
+    )
+    row = instance.store.one("SELECT * FROM knowledge_maintenance WHERE id=?", (identifier,))
+    assert (row["cursor"], row["cursor_recovery_state"]) == (cursor, expected)
+    args = instance.knowledge_maintenance._build_args(row)
+    assert (args.get("expected_revision") == "new") == (expected == 1)
+
+
+@pytest.mark.parametrize("terminal", ["failed", "cancelled"])
+def test_legacy_failed_recovery_preserves_receipt_at_both_commit_boundaries(runtime, terminal):
+    instance, _ = runtime
+    op, identifier, _, project = register(runtime)
+    instance.store.execute(
+        "UPDATE knowledge_maintenance SET cursor=?,cursor_recovery_state=1,"
+        "state='refreshing',pending_key='original-repair-key' WHERE id=?",
+        ("a" * 64, identifier),
+    )
+    instance.store.execute("UPDATE operations SET state=? WHERE id=?", (terminal, op))
+    instance.store.execute(
+        "UPDATE knowledge_maintenance SET operation_id='',pending_key='' WHERE id=?",
+        (identifier,),
+    )
+    # A rollback can be interrupted after its first commit, before backoff.
+    status = instance.knowledge_maintenance.status(project, {})
+    assert not status["enabled"] and status["operation_id"] == op
+    instance.store.execute(
+        "UPDATE knowledge_maintenance SET state='backoff',enabled=1,"
+        "last_error='KNOWLEDGE_REFRESH_FAILED' WHERE id=?",
+        (identifier,),
+    )
+    row = instance.store.one("SELECT * FROM knowledge_maintenance WHERE id=?", (identifier,))
+    assert (row["enabled"], row["state"]) == (0, "needs_review")
+    assert (row["operation_id"], row["pending_key"]) == (op, "original-repair-key")
+    due(instance)
+    assert instance.knowledge_maintenance.prepare(identifier) is None
+
+
 @pytest.mark.parametrize("state", ["submitting", "refreshing", "building", "recovering_cursor"])
 def test_auto_enrollment_never_evicts_an_in_flight_registration(runtime, monkeypatch, state):
     from hub import knowledge_maintenance

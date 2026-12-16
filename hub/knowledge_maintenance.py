@@ -117,6 +117,43 @@ class KnowledgeMaintenance:
                 self.store.execute(
                     f"ALTER TABLE knowledge_maintenance ADD COLUMN {name} {definition}"
                 )
+        self._install_legacy_recovery_compat()
+
+    def _install_legacy_recovery_compat(self):
+        # An older Hub can settle a receipt during rollback but only writes
+        # the cursor. Keep the additive state aligned in that same transaction.
+        # Newer writers settle both fields explicitly in their receipt CAS.
+        self.store.execute(f"""CREATE TRIGGER IF NOT EXISTS knowledge_maintenance_legacy_cursor
+            AFTER UPDATE OF cursor ON knowledge_maintenance
+            WHEN NEW.cursor <> OLD.cursor
+                 AND NEW.cursor_recovery_state = OLD.cursor_recovery_state
+                 AND (NEW.cursor_recovery_state = {CURSOR_REBASE}
+                      OR (NEW.cursor_recovery_state = {CURSOR_REBASED} AND NEW.cursor = ''))
+            BEGIN
+                UPDATE knowledge_maintenance
+                SET cursor_recovery_state = CASE WHEN NEW.cursor = ''
+                    THEN {CURSOR_IDLE} ELSE {CURSOR_REBASED} END
+                WHERE id = NEW.id;
+            END""")
+        # Older Hubs clear the reference before writing generic backoff.
+        # If the bounded recovery has already failed or been cancelled, keep
+        # its receipt even if the older process stops between those writes.
+        self.store.execute(f"""CREATE TRIGGER IF NOT EXISTS knowledge_maintenance_legacy_failure
+            AFTER UPDATE OF operation_id, state ON knowledge_maintenance
+            WHEN NEW.cursor_recovery_state = {CURSOR_REBASE}
+                 AND NEW.cursor_recovery_state = OLD.cursor_recovery_state
+                 AND NEW.cursor = OLD.cursor
+                 AND ((NEW.operation_id = '' AND NEW.pending_key = '')
+                      OR (NEW.operation_id = OLD.operation_id AND NEW.state = 'backoff'
+                          AND NEW.last_error = 'KNOWLEDGE_REFRESH_FAILED'))
+                 AND EXISTS (SELECT 1 FROM operations
+                             WHERE id = OLD.operation_id AND state IN ('failed', 'cancelled'))
+            BEGIN
+                UPDATE knowledge_maintenance
+                SET operation_id = OLD.operation_id, pending_key = OLD.pending_key,
+                    state = 'needs_review', enabled = 0, last_error = 'KNOWLEDGE_RECOVERY_UNCONFIRMED'
+                WHERE id = NEW.id;
+            END""")
 
     def guard(self, maintenance):
         if maintenance is None:
