@@ -62,8 +62,7 @@ REVIEW_BUILD_ERRORS = frozenset(
         "KNOWLEDGE_STORAGE_LIMIT",
     }
 )
-_RECOVERY_PENDING = "_cursor_recovery_pending"
-_RECOVERY_ATTEMPTED = "_cursor_recovery_attempted"
+CURSOR_IDLE, CURSOR_REBASE, CURSOR_REBASED = 0, 1, 2
 
 
 def _options(row):
@@ -112,6 +111,7 @@ class KnowledgeMaintenance:
             "cursor": "TEXT NOT NULL DEFAULT ''",
             "origin": "TEXT NOT NULL DEFAULT 'explicit'",
             "last_write": "REAL",
+            "cursor_recovery_state": "INTEGER NOT NULL DEFAULT 0",
         }.items():
             if name not in columns:
                 self.store.execute(
@@ -443,11 +443,11 @@ class KnowledgeMaintenance:
             operation["state"] == "failed"
             and code == CURSOR_CONFLICT
             and row["cursor"]
-            and not options.get(_RECOVERY_ATTEMPTED)
+            and row["cursor_recovery_state"] == CURSOR_IDLE
         )
         if (
             operation["state"] == "cancelled"
-            or options.get(_RECOVERY_PENDING)
+            or row["cursor_recovery_state"] == CURSOR_REBASE
             or (code in REVIEW_BUILD_ERRORS and not recover)
         ):
             reason = (
@@ -462,21 +462,22 @@ class KnowledgeMaintenance:
         if recover:
             # The existing cursor stays on the wire. A legacy Agent therefore
             # still fails closed rather than starting an unguarded first batch.
-            options[_RECOVERY_PENDING] = options[_RECOVERY_ATTEMPTED] = True
             options.pop("entries", None)
         with self.store.transaction():
             changed = self.store.execute(
                 """UPDATE knowledge_maintenance
-                   SET operation_id='',pending_key='',build_options=?
+                   SET operation_id='',pending_key='',build_options=?,cursor_recovery_state=?
                    WHERE id=? AND enabled=1 AND generation=?
-                     AND operation_id=? AND pending_key=? AND cursor=?""",
+                     AND operation_id=? AND pending_key=? AND cursor=? AND cursor_recovery_state=?""",
                 (
                     json.dumps(options),
+                    CURSOR_REBASE if recover else row["cursor_recovery_state"],
                     row["id"],
                     row["generation"],
                     row["operation_id"],
                     row["pending_key"],
                     row["cursor"],
+                    row["cursor_recovery_state"],
                 ),
             )
             if changed.rowcount:
@@ -491,8 +492,7 @@ class KnowledgeMaintenance:
     def _build_args(row):
         options = _options(row)
         bootstrap = options.pop("bootstrap", False)
-        recovery_pending = options.pop(_RECOVERY_PENDING, False)
-        options.pop(_RECOVERY_ATTEMPTED, None)
+        recovery_pending = row["cursor_recovery_state"] == CURSOR_REBASE
         args = {
             **options,
             "project": row["project_id"],
@@ -514,6 +514,7 @@ class KnowledgeMaintenance:
     def _successor(row, args, outcome):
         options = _options(row)
         building = outcome["state"] == "building"
+        recovery_state = row["cursor_recovery_state"]
         if building:
             continuation = outcome.get("continuation", {})
             if not isinstance(continuation, dict):
@@ -522,22 +523,24 @@ class KnowledgeMaintenance:
             if continuation.get("entries"):
                 args["entries"] = continuation["entries"]
             options["entries"] = args.get("entries", [])
-            if options.pop(_RECOVERY_PENDING, False):
+            if recovery_state == CURSOR_REBASE:
+                recovery_state = CURSOR_REBASED
                 args.pop("expected_revision", None)
                 args["incremental"] = True
         else:
             args.update(cursor="", incremental=True)
             args.pop("expected_revision", None)
             args.pop("entries", None)
-            for field in ("entries", "bootstrap", _RECOVERY_PENDING, _RECOVERY_ATTEMPTED):
+            for field in ("entries", "bootstrap"):
                 options.pop(field, None)
+            recovery_state = CURSOR_IDLE
         args["idempotency_key"] = "knowledge-auto-" + uuid.uuid4().hex
-        return options, building
+        return options, building, recovery_state
 
     def _finish_succeeded(self, row, args, operation, outcome, principal):
         # Parse and validate the exact proposed continuation before clearing the
         # reference to the only durable receipt that knows the new cursor.
-        options, building = self._successor(row, args, outcome)
+        options, building, recovery_state = self._successor(row, args, outcome)
         prepared = self.runtime._invoke("project_knowledge_build", args, principal)
         now = time.time()
         success_at = row["last_success"] if building else operation["updated"]
@@ -545,9 +548,9 @@ class KnowledgeMaintenance:
             changed = self.store.execute(
                 """UPDATE knowledge_maintenance
                    SET operation_id='',pending_key='',cursor=?,build_options=?,state=?,
-                       next_at=?,failures=0,last_error='',last_success=?,updated=?
+                       next_at=?,failures=0,last_error='',last_success=?,updated=?,cursor_recovery_state=?
                    WHERE id=? AND enabled=1 AND generation=?
-                     AND operation_id=? AND pending_key=? AND cursor=?""",
+                     AND operation_id=? AND pending_key=? AND cursor=? AND cursor_recovery_state=?""",
                 (
                     prepared.arguments["cursor"],
                     json.dumps(options),
@@ -555,11 +558,13 @@ class KnowledgeMaintenance:
                     now if building else now + self.interval(row),
                     success_at,
                     now,
+                    recovery_state,
                     row["id"],
                     row["generation"],
                     row["operation_id"],
                     row["pending_key"],
                     row["cursor"],
+                    row["cursor_recovery_state"],
                 ),
             )
         if not changed.rowcount:

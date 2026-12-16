@@ -715,6 +715,17 @@ def test_cursor_repair_preserves_original_key_then_pauses(runtime, monkeypatch, 
     due(instance)
     assert instance.knowledge_maintenance.prepare(identifier) is None
     assert instance.knowledge_maintenance.status(project, {})["state"] == "recovering_cursor"
+    persisted = instance.store.one("SELECT build_options,cursor_recovery_state FROM knowledge_maintenance")
+    assert persisted["cursor_recovery_state"] == 1
+    # An older Hub feeds these JSON options to its existing tool schema.
+    assert not any(key.startswith("_") for key in json.loads(persisted["build_options"]))
+    TOOLS[BUILD].model.model_validate({
+        **json.loads(persisted["build_options"]),
+        "project": "p",
+        "idempotency_key": "rollback-fixture",
+        "cursor": stale_cursor,
+        "incremental": True,
+    })
     # Do not discard the old cursor, nor lose the budget on restart.
     instance.knowledge_maintenance = KnowledgeMaintenance(instance)
     repair, project, caller, guard = instance.knowledge_maintenance.prepare(identifier)
@@ -757,9 +768,9 @@ def test_cursor_repair_continuation_and_success_clear_pending_plan(runtime, monk
     due(instance)
     args, _, _, _ = instance.knowledge_maintenance.prepare(identifier)
     assert not args["cursor"] and not args["expected_revision"] and args["incremental"]
-    options = json.loads(instance.store.one("SELECT build_options FROM knowledge_maintenance")["build_options"])
-    assert "_cursor_recovery_pending" not in options
-    assert "_cursor_recovery_attempted" not in options
+    stored = instance.store.one("SELECT build_options,cursor_recovery_state FROM knowledge_maintenance")
+    assert stored["cursor_recovery_state"] == 0
+    assert not any(key.startswith("_") for key in json.loads(stored["build_options"]))
 
 
 @pytest.mark.parametrize("state", ["submitting", "refreshing", "building", "recovering_cursor"])
