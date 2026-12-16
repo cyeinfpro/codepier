@@ -329,7 +329,7 @@ def test_disable_fences_already_queued_maintenance_delivery(runtime, monkeypatch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('corruption', ['not-fernet', 'invalid-json'])
+@pytest.mark.parametrize('corruption', ['not-fernet', 'invalid-json', 'options-null', 'options-string'])
 async def test_corrupt_registration_does_not_starve_later_projects(runtime, monkeypatch, corruption):
     instance, _ = runtime
     operation, identifier, _, _ = register(runtime)
@@ -338,6 +338,9 @@ async def test_corrupt_registration_does_not_starve_later_projects(runtime, monk
     bad = {**row, 'id': '000-corrupt-record', 'principal': 'not-fernet', 'next_at': -1}
     if corruption == 'invalid-json':
         bad['principal'] = instance.store.encrypt('not-json')
+    elif corruption.startswith('options-'):
+        bad['principal'] = row['principal']
+        bad['build_options'] = 'null' if corruption == 'options-null' else '"incorrect"'
     instance.store.execute('INSERT INTO knowledge_maintenance (' + ','.join(bad) + ') VALUES (' + ','.join('?' for _ in bad) + ')', tuple(bad.values()))
     due(instance)
     monkeypatch.setattr(instance, 'online', lambda _: True)
@@ -772,3 +775,46 @@ def test_auto_enrollment_never_evicts_an_in_flight_registration(runtime, monkeyp
     )
     assert not instance.knowledge_maintenance._make_room("dev", "different-root", existing=False)
     assert instance.store.one("SELECT id FROM knowledge_maintenance")["id"] == identifier
+
+
+def test_cursor_advance_rolls_back_together_with_old_receipt(runtime, monkeypatch):
+    import sqlite3
+
+    instance, principal = runtime
+    old, identifier, _, project = register(runtime)
+    finish_batch(instance, old, "a" * 64)
+    due(instance)
+    monkeypatch.setattr(instance, "online", lambda _: True)
+    args, _, _, guard = instance.knowledge_maintenance.prepare(identifier)
+    batch_id, _ = instance._admit_operation(BUILD, args, project, principal, True, guard)
+    finish_batch(instance, batch_id, "b" * 64)
+    due(instance)
+    execute = instance.store.execute
+
+    def disk_error_after_cursor_statement(statement, *args, **kwargs):
+        result = execute(statement, *args, **kwargs)
+        if "SET operation_id='',pending_key='',cursor=?" in statement:
+            raise sqlite3.OperationalError("fixture write interrupted before the commit")
+        return result
+
+    monkeypatch.setattr(instance.store, "execute", disk_error_after_cursor_statement)
+    with pytest.raises(sqlite3.OperationalError):
+        instance.knowledge_maintenance.prepare(identifier)
+    row = instance.store.one("SELECT * FROM knowledge_maintenance")
+    assert row["operation_id"] == batch_id and row["pending_key"] == args["idempotency_key"]
+    assert row["cursor"] == "a" * 64 and row["last_success"] is None
+    monkeypatch.setattr(instance.store, "execute", execute)
+    prepared = instance.knowledge_maintenance.prepare(identifier)
+    assert prepared[0]["cursor"] == "b" * 64
+    assert instance.store.one("SELECT count(*) AS n FROM operations")["n"] == 2
+
+
+def test_invalid_successor_cursor_never_discards_original_receipt(runtime, monkeypatch):
+    instance, _ = runtime
+    operation, identifier, _, _ = register(runtime)
+    finish_batch(instance, operation, "not-a-cursor")
+    due(instance)
+    monkeypatch.setattr(instance, "online", lambda _: True)
+    assert instance.knowledge_maintenance.prepare(identifier) is None
+    row = instance.store.one("SELECT * FROM knowledge_maintenance")
+    assert row["operation_id"] == operation and not row["cursor"] and not row["enabled"]

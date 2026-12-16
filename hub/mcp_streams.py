@@ -165,7 +165,10 @@ class Streams:
 
     @contextmanager
     def observe(self, request, principal, identifier, wait, ready, *, immediate=False):
+        from hub.runtime import call_wait_deadline
+
         stop = asyncio.Event()
+        budget = call_wait_deadline.set(asyncio.get_running_loop().time() + wait)
         work = asyncio.current_task()
         token = timer = None
 
@@ -199,6 +202,7 @@ class Streams:
                 timer.cancel()
             self.unregister_cancel(token)
             wait_cancelled.reset(context)
+            call_wait_deadline.reset(budget)
 
     def cancel(self, request, principal, identifier):
         key = self.key(request, principal, identifier)

@@ -66,6 +66,13 @@ _RECOVERY_PENDING = "_cursor_recovery_pending"
 _RECOVERY_ATTEMPTED = "_cursor_recovery_attempted"
 
 
+def _options(row):
+    options = json.loads(row["build_options"])
+    if not isinstance(options, dict):
+        raise ValueError("Invalid stored knowledge build options")
+    return options
+
+
 def key_for(project, args):
     return digest(
         json.dumps(
@@ -431,7 +438,7 @@ class KnowledgeMaintenance:
             )
             return
 
-        options = json.loads(row["build_options"])
+        options = _options(row)
         recover = (
             operation["state"] == "failed"
             and code == CURSOR_CONFLICT
@@ -482,7 +489,7 @@ class KnowledgeMaintenance:
 
     @staticmethod
     def _build_args(row):
-        options = json.loads(row["build_options"])
+        options = _options(row)
         bootstrap = options.pop("bootstrap", False)
         recovery_pending = options.pop(_RECOVERY_PENDING, False)
         options.pop(_RECOVERY_ATTEMPTED, None)
@@ -503,51 +510,81 @@ class KnowledgeMaintenance:
             args["workspace_id"] = row["workspace"]
         return args
 
-    def _finish_succeeded(self, row, args, operation, outcome):
-        self.store.execute(
-            "UPDATE knowledge_maintenance SET operation_id='',pending_key='' WHERE id=? AND generation=?",
-            (row["id"], row["generation"]),
-        )
-        if outcome.get("state") == "building":
-            args["cursor"] = outcome["cursor"]
+    @staticmethod
+    def _successor(row, args, outcome):
+        options = _options(row)
+        building = outcome["state"] == "building"
+        if building:
             continuation = outcome.get("continuation", {})
+            if not isinstance(continuation, dict):
+                raise DevError("KNOWLEDGE_OUTCOME_UNCONFIRMED", "续建回执无效；保留原操作", 409)
+            args["cursor"] = outcome["cursor"]
             if continuation.get("entries"):
                 args["entries"] = continuation["entries"]
-            build_options = json.loads(row["build_options"])
-            build_options["entries"] = args.get("entries", [])
-            if build_options.pop(_RECOVERY_PENDING, False):
+            options["entries"] = args.get("entries", [])
+            if options.pop(_RECOVERY_PENDING, False):
                 args.pop("expected_revision", None)
                 args["incremental"] = True
-            self.store.execute(
-                "UPDATE knowledge_maintenance SET cursor=?,build_options=? WHERE id=? AND generation=?",
-                (args["cursor"], json.dumps(build_options), row["id"], row["generation"]),
-            )
-            self.update(row, "building", delay=0)
         else:
-            args["cursor"] = ""
-            args["incremental"] = True
+            args.update(cursor="", incremental=True)
             args.pop("expected_revision", None)
             args.pop("entries", None)
-            build_options = json.loads(row["build_options"])
-            build_options.pop("entries", None)
-            build_options.pop("bootstrap", None)
-            build_options.pop(_RECOVERY_PENDING, None)
-            build_options.pop(_RECOVERY_ATTEMPTED, None)
-            self.store.execute(
-                "UPDATE knowledge_maintenance SET cursor='',build_options=? WHERE id=? AND generation=?",
-                (json.dumps(build_options), row["id"], row["generation"]),
+            for field in ("entries", "bootstrap", _RECOVERY_PENDING, _RECOVERY_ATTEMPTED):
+                options.pop(field, None)
+        args["idempotency_key"] = "knowledge-auto-" + uuid.uuid4().hex
+        return options, building
+
+    def _finish_succeeded(self, row, args, operation, outcome, principal):
+        # Parse and validate the exact proposed continuation before clearing the
+        # reference to the only durable receipt that knows the new cursor.
+        options, building = self._successor(row, args, outcome)
+        prepared = self.runtime._invoke("project_knowledge_build", args, principal)
+        now = time.time()
+        success_at = row["last_success"] if building else operation["updated"]
+        with self.store.transaction():
+            changed = self.store.execute(
+                """UPDATE knowledge_maintenance
+                   SET operation_id='',pending_key='',cursor=?,build_options=?,state=?,
+                       next_at=?,failures=0,last_error='',last_success=?,updated=?
+                   WHERE id=? AND enabled=1 AND generation=?
+                     AND operation_id=? AND pending_key=? AND cursor=?""",
+                (
+                    prepared.arguments["cursor"],
+                    json.dumps(options),
+                    "building" if building else "watching",
+                    now if building else now + self.interval(row),
+                    success_at,
+                    now,
+                    row["id"],
+                    row["generation"],
+                    row["operation_id"],
+                    row["pending_key"],
+                    row["cursor"],
+                ),
             )
-            self.update(row, "watching", success=True, success_at=operation["updated"])
-        row = {
+        if not changed.rowcount:
+            return None
+        return {
             **row,
             "operation_id": "",
             "pending_key": "",
             "failures": 0,
-            "last_success": row["last_success"]
-            if outcome.get("state") == "building"
-            else operation["updated"],
-        }
-        return row
+            "last_success": success_at,
+        }, prepared
+
+    def _successful_outcome(self, operation):
+        try:
+            receipt = self.runtime.operation_result(operation)
+        except (DevError, InvalidToken, ValueError, TypeError):
+            return None
+        if not isinstance(receipt, dict) or receipt.get("ok") is not True:
+            return None
+        outcome = receipt.get("data")
+        if not isinstance(outcome, dict) or outcome.get("state") not in {"ready", "building"}:
+            return None
+        if outcome["state"] == "building" and not outcome.get("cursor"):
+            return None
+        return outcome
 
     def prepare(self, identifier):
         row = self.store.one("SELECT * FROM knowledge_maintenance WHERE id=?", (identifier,))
@@ -587,28 +624,16 @@ class KnowledgeMaintenance:
                 if operation["state"] != "succeeded":
                     self._finish_failed(row, operation)
                     return None
-                try:
-                    receipt = self.runtime.operation_result(operation)
-                except (DevError, InvalidToken, ValueError, TypeError):
-                    receipt = None
-                outcome = (
-                    receipt.get("data")
-                    if isinstance(receipt, dict) and receipt.get("ok") is True
-                    else None
-                )
-                if (
-                    not isinstance(outcome, dict)
-                    or outcome.get("state") not in {"ready", "building"}
-                    or outcome["state"] == "building"
-                    and not outcome.get("cursor")
-                ):
+                outcome = self._successful_outcome(operation)
+                if outcome is None:
                     self.update(
                         row, "needs_review", error="KNOWLEDGE_OUTCOME_UNCONFIRMED", disable=True
                     )
                     return None
-                row = self._finish_succeeded(row, args, operation, outcome)
-                args["idempotency_key"] = "knowledge-auto-" + uuid.uuid4().hex
-                prepared = self.runtime._invoke("project_knowledge_build", args, principal)
+                successor = self._finish_succeeded(row, args, operation, outcome, principal)
+                if successor is None:
+                    return None
+                row, prepared = successor
             if not self.runtime.online(project["device_id"]):
                 self.update(row, "offline")
                 return None

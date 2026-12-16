@@ -262,7 +262,14 @@ def _may_recover_retry(request):
     # CodePier's Remote Gateway binds this explicit key, not arguments from
     # arbitrary external schemas. Never invent a recovery contract for them.
     gateway_key = metadata.get("codepier/idempotencyKey") if isinstance(metadata, dict) else None
-    return isinstance(gateway_key, str) and 8 <= len(gateway_key) <= 128
+    return (
+        isinstance(name, str)
+        and len(name) <= 64
+        and name not in TOOLS
+        and re.fullmatch(r"[a-z][a-z0-9_]{0,19}__[A-Za-z0-9_.-]+", name) is not None
+        and isinstance(gateway_key, str)
+        and 8 <= len(gateway_key) <= 128
+    )
 
 
 def _stream_payload(response, request, *, deadline, clock, on_progress):

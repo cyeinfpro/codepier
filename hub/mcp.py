@@ -94,6 +94,8 @@ def _num_wait(value, default=0.0):
 
 def _expected_wait_seconds(name, arguments, plan, runtime):
     if plan is not None:
+        if plan.tool == "process" and plan.args.get("operation") == "wait":
+            return _expected_wait_seconds(plan.tool, plan.args, None, runtime)
         return float(plan.wait or 0)
     if name == "process" and arguments.get("operation", "list") == "wait":
         return _num_wait(arguments.get("wait_seconds"), 5.0)
@@ -101,15 +103,15 @@ def _expected_wait_seconds(name, arguments, plan, runtime):
         return _num_wait(arguments.get("wait_seconds"), 30.0)
     if name == "exec":
         opts = arguments.get("options") if isinstance(arguments.get("options"), dict) else {}
-        explicit = max(
-            _num_wait(arguments.get("yield_seconds"), 0.0),
-            _num_wait(opts.get("yield_seconds"), 0.0),
-        )
-        if explicit > 0:
-            return explicit
+        if "yield_seconds" in arguments or "yield_seconds" in opts:
+            return max(
+                _num_wait(arguments.get("yield_seconds"), 0.0),
+                _num_wait(opts.get("yield_seconds"), 0.0),
+            )
         target = arguments.get("target")
         if isinstance(target, str) and target.startswith("vps:"):
             return 10.0
+        return float(TOOLS["exec"].model.model_fields["yield_seconds"].default)
     tool = TOOLS.get(name)
     if tool is not None and not getattr(tool, "local", True):
         return float(getattr(runtime, "wait_seconds", 0) or 0)

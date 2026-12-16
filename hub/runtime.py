@@ -1474,6 +1474,13 @@ class Runtime:
             if not waiters:
                 self.operation_waiters.pop(operation_id, None)
 
+    @staticmethod
+    def _response_budget(seconds):
+        deadline = call_wait_deadline.get()
+        return (
+            min(seconds, max(0, deadline - time.monotonic())) if deadline is not None else seconds
+        )
+
     async def wait_operation(
         self,
         id: str,
@@ -1482,38 +1489,25 @@ class Runtime:
         *,
         cancel_event: asyncio.Event | None = None,
     ):
+        from hub.mcp_streams import wait_cancelled
+
+        stop = cancel_event if cancel_event is not None else wait_cancelled.get()
+        deadline = time.monotonic() + self._response_budget(max(0.0, float(seconds)))
         event = asyncio.Event()
         waiters = self.operation_waiters.setdefault(id, set())
         waiters.add(event)
         try:
-            # Register before checking the durable state so completion cannot
-            # fall between the check and subscription. Reauthorize on return.
+            # Time spent getting the authorized row counts against this observer,
+            # never the operation. Register first so a completion cannot race it.
             row = await self.store.run_read(self.operation_row, id, principal, status_only=True)
-            wait_seconds = max(0.0, float(seconds))
+            remaining = deadline - time.monotonic()
             if (
-                wait_seconds > 0
+                remaining > 0
                 and not self.stopping
                 and row["state"] in ACTIVE | {"unknown"}
-                and not (cancel_event is not None and cancel_event.is_set())
+                and not (stop is not None and stop.is_set())
             ):
-                if cancel_event is None:
-                    with contextlib.suppress(asyncio.TimeoutError):
-                        await asyncio.wait_for(event.wait(), wait_seconds)
-                else:
-                    wait_task = asyncio.create_task(event.wait())
-                    cancel_task = asyncio.create_task(cancel_event.wait())
-                    try:
-                        await asyncio.wait(
-                            {wait_task, cancel_task},
-                            timeout=wait_seconds,
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-                    finally:
-                        for task in (wait_task, cancel_task):
-                            if not task.done():
-                                task.cancel()
-                                with contextlib.suppress(asyncio.CancelledError):
-                                    await task
+                await self._wait_for_operation_signal(id, event, stop, remaining)
         finally:
             waiters.discard(event)
             if not waiters:
@@ -1525,11 +1519,14 @@ class Runtime:
         Register before querying and re-read after every wake. Output events
         alone do not finish a batch wait. No task, result or IAM memo is retained.
         """
+        from hub.mcp_streams import wait_cancelled
+
+        stop = wait_cancelled.get()
         ids = list(dict.fromkeys(ids))
         event = asyncio.Event()
         for identifier in ids:
             self.operation_waiters.setdefault(identifier, set()).add(event)
-        deadline = asyncio.get_running_loop().time() + max(0, seconds)
+        deadline = asyncio.get_running_loop().time() + self._response_budget(max(0, seconds))
         try:
             while True:
                 event.clear()
@@ -1549,11 +1546,9 @@ class Runtime:
                 if not rows or any(row["state"] not in ACTIVE | {"unknown"} for row in rows):
                     return
                 remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0 or self.stopping:
+                if remaining <= 0 or self.stopping or (stop is not None and stop.is_set()):
                     return
-                try:
-                    await asyncio.wait_for(event.wait(), remaining)
-                except asyncio.TimeoutError:
+                if not await self._wait_for_operation_signal(ids[0], event, stop, remaining):
                     return
         finally:
             for identifier in ids:
@@ -1936,7 +1931,7 @@ class Runtime:
             and prepared.arguments["target"].startswith("vps:")
         ):
             yield_seconds = 10
-        if name == "exec" and receipt.get("pending") and yield_seconds:
+        if name == "exec" and receipt.get("pending") and self._response_budget(yield_seconds) > 0:
             await self.wait_operation(receipt["operation_id"], principal, yield_seconds)
             await self.store.run(
                 self.store.audit, principal.actor, "operations_wait", receipt["operation_id"]
@@ -2392,10 +2387,7 @@ class Runtime:
 
         if future.done():
             return not future.cancelled()
-        deadline = call_wait_deadline.get()
-        remaining = self.wait_seconds
-        if deadline is not None:
-            remaining = min(remaining, deadline - time.monotonic())
+        remaining = self._response_budget(self.wait_seconds)
         stop = wait_cancelled.get()
         if remaining <= 0 or (stop is not None and stop.is_set()):
             return False

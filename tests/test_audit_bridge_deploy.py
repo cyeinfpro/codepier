@@ -295,9 +295,12 @@ def test_agent_installer_resolves_inputs_from_callers_directory(tmp_path, pairin
         env={**os.environ, "PYTHON": str(fake_python), "PYTHON_LOG": str(log)})
     assert result.returncode == 0, result.stdout + result.stderr
     arguments = log.read_text().splitlines()
-    assert arguments[-6:] == ["--pairing-file", pairing if pairing.startswith("~") else str(caller / pairing),
-                              "--allow", root if root.startswith("~") else str(caller / root),
-                              "--shell", "full"]
+    assert arguments[-9:] == [
+        str(checkout / "scripts" / "install_agent.py"), "--source", str(checkout),
+        "--shell", "full",
+        "--pairing-file", pairing if pairing.startswith("~") else str(caller / pairing),
+        "--allow", root if root.startswith("~") else str(caller / root),
+    ]
 
 
 def test_unkeyed_remote_write_with_incomplete_reply_is_never_replayed():
@@ -339,3 +342,19 @@ def test_sse_yields_matched_progress_before_the_final_multiline_response():
         result = bridge.forward(client, "http://fixture", request, {}, on_progress=seen.append)
     assert result["result"] == {"done": True}
     assert seen[0]["params"]["progress"] == 1
+
+
+def test_gateway_key_does_not_authorize_replaying_a_native_unified_operation():
+    forwarded = []
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "query", "arguments": {"action": "file"},
+                          "_meta": {"codepier/idempotencyKey": "fixture-unused-meta"}}}
+
+    def incomplete(probe):
+        forwarded.append(probe)
+        return httpx.Response(200, json={"incomplete": True})
+
+    with httpx.Client(transport=httpx.MockTransport(incomplete)) as client:
+        with pytest.raises(bridge.UnconfirmedRequest):
+            bridge.forward(client, "http://fixture", request, {}, sleep=lambda _: None)
+    assert len(forwarded) == 1

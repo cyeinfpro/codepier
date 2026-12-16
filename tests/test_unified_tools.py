@@ -490,7 +490,7 @@ async def test_first_dispatch_wait_uses_elapsed_budget_and_cancels_only_observer
     from hub.mcp_streams import wait_cancelled
     from hub.runtime import Runtime, call_wait_deadline
 
-    owner = SimpleNamespace(wait_seconds=30)
+    owner = SimpleNamespace(wait_seconds=30, _response_budget=Runtime._response_budget)
     receipt = asyncio.get_running_loop().create_future()
     deadline_token = call_wait_deadline.set(time.monotonic() - 1)
     try:
@@ -521,3 +521,51 @@ def test_waited_single_exec_keeps_receipt_identity_outside_projection():
     assert receipt.pending_exec({"operations": [waited]}, "process", {}, plan) == (waited, plan.args)
     assert receipt.pending_exec({"operations": [waited, waited]}, "process", {}, plan) == (None, None)
     assert receipt.pending_exec({"operations": [{"operation_id": "different"}]}, "process", {}, plan) == (None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait", [0, 1])
+async def test_runtime_exec_yield_can_never_outlast_unified_wait(wait):
+    import time
+    from types import SimpleNamespace
+    from hub.runtime import DeferredCall, Runtime
+
+    arrivals = []
+    pending = {"operation_id": "original", "pending": True}
+
+    class FixtureRuntime(Runtime):
+        def __init__(self):
+            self._loop = None
+
+            async def run(fn, *args, **kwargs):
+                return fn(*args, **kwargs)
+            self.store = SimpleNamespace(run=run, run_read=run, audit=lambda *_: None)
+
+        def _invoke(self, name, raw, principal):
+            assert name == "exec"
+            return DeferredCall("dispatch", {**raw, "yield_seconds": 10}, {"id": "fixture"})
+
+        async def dispatch(self, name, args, project, principal, background=False):
+            arrivals.append(("dispatch", args))
+            return pending
+
+        async def wait_operation(self, identifier, principal, seconds):
+            assert wait > 0 and identifier == "original"
+            arrivals.append(("observe", self._response_budget(seconds)))
+
+        def _read_after_wait(self, args, principal):
+            return {"operation_id": args["operation_id"], "state": "succeeded"}
+
+    runtime = FixtureRuntime()
+    # Use a synthetic prepared receipt; no subprocess or network transfer.
+    plan = u.Plan("act", "exec", "", "exec", {"target": "vps:fixture", "idempotency_key": KEY}, wait=wait)
+    started = time.monotonic()
+    value, name, _ = await ut.execute(runtime, plan, ME)
+    assert name == "exec" and value["operation_id"] == "original"
+    assert arrivals[0][1]["idempotency_key"] == KEY
+    assert len([event for event in arrivals if event[0] == "dispatch"]) == 1
+    if wait:
+        assert 0 < arrivals[1][1] <= 1
+    else:
+        assert len(arrivals) == 1 and value["pending"]
+    assert time.monotonic() - started < 2

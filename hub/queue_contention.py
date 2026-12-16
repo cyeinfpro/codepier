@@ -241,6 +241,9 @@ def _agent_durations(events):
         stage = event["stage"]
         if stage == "registered":
             durations, start, persist = {}, None, None
+        elif stage == "accepted" and start is not None:
+            # A legacy Agent may restart without emitting a registered event.
+            durations, start, persist = {}, None, None
         if stage in ("registered", "accepted"):
             durations.update(safe_receipt_detail(stage, _event_object(event)))
         if stage == "executing":

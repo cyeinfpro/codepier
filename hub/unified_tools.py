@@ -404,7 +404,11 @@ async def execute(runtime, plan, principal, *, receipt=None):
     from hub.runtime import call_wait_deadline
 
     started = time.monotonic()
-    token = call_wait_deadline.set(started + float(plan.wait or 0))
+    deadline = call_wait_deadline.get()
+    if not (plan.tool == "process" and plan.args.get("operation") == "wait"):
+        own = started + float(plan.wait or 0)
+        deadline = own if deadline is None else min(deadline, own)
+    token = call_wait_deadline.set(deadline)
     try:
         value = await runtime.invoke(plan.tool, plan.args, principal)
     finally:
@@ -419,5 +423,6 @@ async def execute(runtime, plan, principal, *, receipt=None):
         and value.get("pending")
         and isinstance(value.get("operation_id"), str)
     ):
-        return await _wait(runtime, plan, value, principal, started)
+        bounded_started = min(started, deadline - plan.wait) if deadline is not None else started
+        return await _wait(runtime, plan, value, principal, bounded_started)
     return value, plan.tool, plan.args
