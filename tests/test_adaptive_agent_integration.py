@@ -172,6 +172,7 @@ async def test_invalid_preference_does_not_close_authenticated_transport(agent, 
     if not handshake:
         frames.insert(0, bad)
     received = []
+    probe_answered = asyncio.Event()
 
     class Socket:
         def __init__(self):
@@ -190,6 +191,10 @@ async def test_invalid_preference_does_not_close_authenticated_transport(agent, 
         async def send(self, packet):
             if packet.get("type") == "hello":
                 ready["channel_binding"] = dict(packet["channel_binding"])
+            elif packet.get("type") == "status":
+                received.append(packet)
+                if packet.get("id") == "probe-after-bad":
+                    probe_answered.set()
 
         def __aiter__(self):
             return self
@@ -198,6 +203,8 @@ async def test_invalid_preference_does_not_close_authenticated_transport(agent, 
             try:
                 return next(self.frames)
             except StopIteration:
+                # Keep the Hub connected until the asynchronously queued reply arrives.
+                await probe_answered.wait()
                 raise StopAsyncIteration
 
     class Channel:
@@ -213,16 +220,13 @@ async def test_invalid_preference_does_not_close_authenticated_transport(agent, 
     async def idle():
         await asyncio.Event().wait()
 
-    async def status(identifier):
-        received.append(identifier)
-
     monkeypatch.setattr("agent.runner.websockets.connect", lambda *args, **kwargs: Socket())
     monkeypatch.setattr("agent.runner.SecureChannel", Channel)
     monkeypatch.setattr(instance, "heartbeat", idle)
     monkeypatch.setattr(instance.native, "sync", idle)
-    monkeypatch.setattr(instance, "report_status", status)
-    await instance.connect_once()
-    assert received == ["probe-after-bad"]
+    async with asyncio.timeout(5):
+        await instance.connect_once()
+    assert received == [{"type": "status", "id": "probe-after-bad", "status": "missing"}]
     assert instance.connection_number == 1
     assert instance.journal.meta("hub_channel_binding") == "1"
     assert instance.scheduler_revision == good["revision"]

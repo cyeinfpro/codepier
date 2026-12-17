@@ -201,6 +201,7 @@ class AuthenticatedSocket:
         self.hello = True
         self.sent = []
         self.ack_state = []
+        self.ack_received = asyncio.Event()
 
     async def accept(self):
         pass
@@ -214,6 +215,9 @@ class AuthenticatedSocket:
             return self.channel.pack({'type': 'hello', 'journal_id': 'fixture-control-journal',
                 'delivery_protocol': 2, **advertisement(catalog_digest())})
         if not self.frames:
+            # Replies are queued; a live Agent keeps reading until it gets
+            # the ACK. Disconnecting immediately here cancels the async writer.
+            await self.ack_received.wait()
             raise WebSocketDisconnect(code=1000)
         return self.channel.pack(self.frames.pop(0))
 
@@ -232,6 +236,7 @@ class AuthenticatedSocket:
                 self.ack_state.append((
                     (persisted[0], unseal(self.fixture.store, persisted[1])),
                     reader.execute("SELECT value FROM meta WHERE key='control-outbox'").fetchone()))
+            self.ack_received.set()
 
     async def close(self, **_):
         pass
@@ -253,7 +258,7 @@ async def test_real_receive_loop_queues_once_and_ack_follows_durable_outbox(ingr
     original = e.store.run_control
 
     async def observe(function, /, *args, **kwargs):
-        submitted.append(function.__name__)
+        submitted.append((function.__name__, args[3]['type'], args[3]['id']))
         return await original(function, *args, **kwargs)
 
     def outbox(completed):
@@ -264,9 +269,22 @@ async def test_real_receive_loop_queues_once_and_ack_follows_durable_outbox(ingr
 
     monkeypatch.setattr(e.store, 'run_control', observe)
     monkeypatch.setattr(e.runtime.collaboration, 'events', SimpleNamespace(operation_completed=outbox))
-    await e.runtime.agent_socket(socket, 'dev')
-    assert submitted == ['_receive_agent_frame'] * len(frames)
+    async with asyncio.timeout(5):
+        await e.runtime.agent_socket(socket, 'dev')
+    assert submitted == [
+        ('_receive_timed_receipt', 'accepted', identifier),
+        ('_receive_timed_receipt', 'started', identifier),
+        ('_receive_agent_frame', 'output', identifier),
+        ('_receive_timed_receipt', 'result', identifier),
+    ]
+    # An aborted result transaction was never recorded as completed.
+    stages = e.runtime.delivery_metrics.snapshot()['receipt_stages_ms']
+    assert set(stages) == ({'accepted', 'started'} if fail_outbox else {'accepted', 'started', 'result'})
+    for receipt in stages.values():
+        assert set(receipt) == {'unpack', 'store_queue', 'store_run'}
+        assert all(stage['count'] == 1 for stage in receipt.values())
     if fail_outbox:
+        assert not any(frame['type'] == 'ack' for frame in socket.sent)
         assert socket.ack_state == []
         row = e.store.one('SELECT result,payload FROM operations WHERE id=?', (identifier,))
         assert row['result'] is None and row['payload'] is not None
@@ -302,7 +320,9 @@ async def test_audit_failure_after_commit_replays_ack_without_repeating_completi
     monkeypatch.setattr(e.runtime.collaboration, 'events', SimpleNamespace(operation_completed=outbox))
     monkeypatch.setattr(e.store, 'audit', fail_auxiliary_audit)
     first = AuthenticatedSocket(e, [result_frame(identifier)])
-    await e.runtime.agent_socket(first, 'dev')
+    async with asyncio.timeout(5):
+        await e.runtime.agent_socket(first, 'dev')
+    assert not any(frame['type'] == 'ack' for frame in first.sent)
     assert first.ack_state == []
     persisted = e.store.one('SELECT state,result,output,output_seq FROM operations WHERE id=?', (identifier,))
     assert persisted['state'] == 'succeeded'
@@ -310,7 +330,8 @@ async def test_audit_failure_after_commit_replays_ack_without_repeating_completi
     # The Agent keeps its result until ACK. A new authenticated connection can
     # replay that receipt without reverting or repeating a committed result.
     second = AuthenticatedSocket(e, [result_frame(identifier)])
-    await e.runtime.agent_socket(second, 'dev')
+    async with asyncio.timeout(5):
+        await e.runtime.agent_socket(second, 'dev')
     assert second.ack_state == [(('succeeded', 'final fixture tail'), ('committed',))]
     assert e.store.one('SELECT state,result,output,output_seq FROM operations WHERE id=?', (identifier,)) == persisted
     assert completed == [identifier]

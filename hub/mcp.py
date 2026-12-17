@@ -38,7 +38,8 @@ from hub.mcp_tasks import (
     arguments as task_arguments,
 )
 from shared.contracts import TOOLS
-from shared.core_contracts import CORE_INSTRUCTIONS, CORE_WORKFLOW_INSTRUCTIONS
+from shared.core_contracts import CORE_FACADES, CORE_INSTRUCTIONS, CORE_WORKFLOW_INSTRUCTIONS
+from hub.tool_discovery import catalogs
 from hub.core_tools import result as core_result
 from shared.mcp_presentation import present, error_view
 from shared.util import DevError, VERSION, valid_json_value
@@ -92,12 +93,27 @@ def _num_wait(value, default=0.0):
     )
 
 
+def _uses_agent_receipt(name, arguments):
+    """Resolve the actual wait owner, not the local facade's registration."""
+    name = {"project_query": "workspace", "task_query": "process"}.get(name, name)
+    if name in CORE_FACADES:
+        default = TOOLS[name].model.model_fields["operation"].default
+        action = arguments.get("operation", default)
+        if not isinstance(action, str):
+            return False  # The normal schema validator reports malformed input.
+        name = catalogs()[name].get(action)
+    # The Hub owns project creation but must first await system_validate on
+    # the device. A zero budget would make every new mapping look pending.
+    tool = TOOLS.get(name)
+    return name == "projects_create" or (tool is not None and not getattr(tool, "local", True))
+
+
 def _expected_wait_seconds(name, arguments, plan, runtime):
     if plan is not None:
         if plan.tool == "process" and plan.args.get("operation") == "wait":
             return _expected_wait_seconds(plan.tool, plan.args, None, runtime)
         return float(plan.wait or 0)
-    if name == "process" and arguments.get("operation", "list") == "wait":
+    if name in {"process", "task_query"} and arguments.get("operation", "list") == "wait":
         return _num_wait(arguments.get("wait_seconds"), 5.0)
     if name == "operations_wait":
         return _num_wait(arguments.get("wait_seconds"), 30.0)
@@ -112,8 +128,7 @@ def _expected_wait_seconds(name, arguments, plan, runtime):
         if isinstance(target, str) and target.startswith("vps:"):
             return 10.0
         return float(TOOLS["exec"].model.model_fields["yield_seconds"].default)
-    tool = TOOLS.get(name)
-    if tool is not None and not getattr(tool, "local", True):
+    if _uses_agent_receipt(name, arguments):
         return float(getattr(runtime, "wait_seconds", 0) or 0)
     return _num_wait(arguments.get("wait_seconds"), 0.0)
 

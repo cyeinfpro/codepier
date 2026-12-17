@@ -125,3 +125,51 @@ def test_fixture_client_surfaces_failed_mutation_without_replay(http_server):
         assert (later['method'], later['path']) == ('GET', '/after-failure')
         assert mutation['connection'] != later['connection']
         assert http_server.requests.empty()
+
+
+def _fixture_mcp(payload, *, accept='application/json, text/event-stream',
+                 status=200, mime='text/event-stream; charset=utf-8'):
+    request = httpx.Request('POST', 'http://fixture.invalid/mcp', headers={'Accept': accept})
+    response = httpx.Response(status, content=payload, headers={'Content-Type': mime}, request=request)
+    stack = support.Stack.__new__(support.Stack)
+    stack.rpc = lambda *args: response
+    return stack.mcp('workspace')
+
+
+_FRAME = 'event: message\ndata: {"jsonrpc":"2.0","id":1,\ndata: "result":{"isError":true}}\n\n'
+
+
+def test_stack_mcp_accepts_one_negotiated_message_and_preserves_tool_error():
+    wire = (': keepalive\n\n' + _FRAME).replace('\n', '\r\n')
+    assert _fixture_mcp(wire) == {'isError': True}
+    raw = '{"jsonrpc":"2.0","id":1,"result":{"isError":false}}'
+    assert _fixture_mcp(raw, mime='application/json', accept='application/json') == {'isError': False}
+    with pytest.raises(json.JSONDecodeError):
+        _fixture_mcp(wire, mime='application/json')
+
+
+@pytest.mark.parametrize('kwargs', [
+    {'accept': 'application/json'},
+    {'accept': 'application/json, text/event-stream;q=0'},
+    {'accept': 'text/event-stream'},
+    {'status': 403},
+])
+def test_stack_mcp_rejects_unnegotiated_or_failed_stream(kwargs):
+    with pytest.raises(AssertionError):
+        _fixture_mcp(_FRAME, **kwargs)
+
+
+@pytest.mark.parametrize('wire', [
+    ': keepalive\n\n',
+    _FRAME + _FRAME,
+    _FRAME[:-1],
+    _FRAME.replace('event: message', 'event: unknown'),
+    _FRAME.replace('"id":1', '"id":2'),
+    _FRAME.replace('"id":1', '"id":true'),
+    _FRAME.replace('"2.0"', '"1.0"'),
+    _FRAME.replace('"result"', '"error"'),
+    _FRAME.replace('"result"', '"error":{"code":-32603},"result"'),
+])
+def test_stack_mcp_rejects_incomplete_duplicate_or_failed_terminal_messages(wire):
+    with pytest.raises(AssertionError):
+        _fixture_mcp(wire)

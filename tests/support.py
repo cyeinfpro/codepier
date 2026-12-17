@@ -93,6 +93,31 @@ def wait_for_agent(process, is_online, timeout=45):
     raise AssertionError(f'Fixture Agent did not become online within {timeout}s: {last}; inspect its preserved agent.log')
 
 
+def _mcp_sse_result(response, request_id):
+    """Hub emits keepalive comments and exactly one final JSON-RPC message."""
+    assert response.status_code == 200, response.status_code
+    accepted = {v.strip().lower() for v in response.request.headers.get('accept', '').split(',')}
+    assert {'application/json', 'text/event-stream'} <= accepted, 'unnegotiated MCP stream'
+    stream = response.content.decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
+    assert stream.endswith('\n\n'), 'truncated MCP stream'
+    messages = []
+    for block in stream.split('\n\n'):
+        fields = [line for line in block.split('\n') if line and not line.startswith(':')]
+        if not fields:
+            continue
+        assert fields[0] in ('event: message', 'event:message'), 'unexpected MCP event'
+        data = fields[1:]
+        assert data and all(line.startswith('data:') for line in data), 'invalid MCP event'
+        messages.append(json.loads('\n'.join(line[5:].removeprefix(' ') for line in data)))
+    assert len(messages) == 1, 'expected one MCP terminal frame'
+    body = messages[0]
+    assert isinstance(body, dict) and body.get('jsonrpc') == '2.0'
+    assert type(body.get('id')) is type(request_id) and body['id'] == request_id
+    assert 'error' not in body, body.get('error')
+    assert isinstance(body.get('result'), dict)
+    return body['result']
+
+
 class Stack:
     def __init__(self, directory):
         self.directory=Path(directory); self.directory.mkdir(parents=True,exist_ok=True)
@@ -192,7 +217,10 @@ class Stack:
         h={'Accept':'application/json, text/event-stream','Content-Type':'application/json','Authorization':'Bearer '+(token_value or self.pat),'MCP-Protocol-Version':'2025-11-25',**(headers or {})}
         return self.client.post(url,headers=h,json={'jsonrpc':'2.0','id':id,'method':method,'params':params or {}})
     def mcp(self,name,args=None,token_value=None):
-        r=self.rpc('tools/call',{'name':name,'arguments':args or {}},token_value);self.must(r);return r.json()['result']
+        r=self.rpc('tools/call',{'name':name,'arguments':args or {}},token_value)
+        if r.headers.get('content-type', '').partition(';')[0].strip().lower() == 'text/event-stream':
+            return _mcp_sse_result(r, request_id=1)
+        return self.must(r)['result']
     def poll(self,id,timeout=8):
         return wait_for(lambda:(lambda r:r if r['state'] not in {'running','queued','unknown','reconnecting','cancelling'} else None)(self.client.get('/api/operations/'+id).json()),timeout)
     def close(self):

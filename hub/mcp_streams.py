@@ -6,6 +6,7 @@ from contextvars import ContextVar
 import hashlib
 import json
 import os
+import time
 
 from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
@@ -168,7 +169,9 @@ class Streams:
         from hub.runtime import call_wait_deadline
 
         stop = asyncio.Event()
-        budget = call_wait_deadline.set(asyncio.get_running_loop().time() + wait)
+        # Runtime and unified tools subtract time.monotonic() from this
+        # deadline. An event loop's private clock may use a different epoch.
+        budget = call_wait_deadline.set(time.monotonic() + wait)
         work = asyncio.current_task()
         token = timer = None
 

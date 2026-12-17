@@ -22,7 +22,7 @@ from agent.journal import Journal
 from agent.runner import Agent
 from hub.runtime import Runtime, Principal
 from hub.store import Store, SCHEMA
-from scripts.mcp_stdio_bridge import forward, prepare_request
+from scripts.mcp_stdio_bridge import UnconfirmedRequest, forward, prepare_request
 from shared.contracts import TOOLS
 from shared.crypto import digest, token
 from shared.util import atomic_json, DevError
@@ -129,12 +129,52 @@ def test_bridge_does_not_retry_real_tool_failure_or_change_existing_key():
     assert len(calls)==1
 
 
-def test_bridge_retries_are_bounded():
-    calls=[]
-    def handler(r): calls.append(r);return httpx.Response(503)
-    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
-        with pytest.raises(httpx.HTTPStatusError): forward(c,'http://fixture',{'id':1},{},sleep=lambda _:None)
-    assert len(calls)==6
+@pytest.mark.parametrize('request_kind', ['read', 'keyed-write'])
+def test_bridge_retries_are_bounded(request_kind):
+    # Exercise the full retry budget with operations that can safely be replayed.
+    request = {'jsonrpc': '2.0', 'id': 1, 'method': 'ping'}
+    if request_kind == 'keyed-write':
+        request = prepare_request({
+            'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+            'params': {'name': 'fs_write', 'arguments': {
+                'project': 'ProjectAlpha', 'path': 'x', 'content': 'abc', 'expected_sha256': 'new',
+            }},
+        })
+        assert request['params']['arguments']['idempotency_key'].startswith('bridge-')
+    calls = []
+    delays = []
+
+    def handler(r):
+        calls.append(json.loads(r.content))
+        return httpx.Response(503)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(httpx.HTTPStatusError) as failure:
+            forward(client, 'http://fixture', request, {}, sleep=delays.append)
+    assert failure.value.response.status_code == 503
+    assert calls == [request] * 6
+    assert len(delays) == 5
+
+
+@pytest.mark.parametrize('payload', [
+    {'id': 1},
+    {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+     'params': {'name': 'remote_example__persist', 'arguments': {'value': 1}}},
+])
+def test_bridge_unconfirmed_503_never_replays_a_request_without_recovery_evidence(payload):
+    calls = []
+    delays = []
+
+    def handler(r):
+        calls.append(json.loads(r.content))
+        return httpx.Response(503)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(UnconfirmedRequest) as failure:
+            forward(client, 'http://fixture', payload, {}, sleep=delays.append)
+    assert isinstance(failure.value.__cause__, httpx.HTTPStatusError)
+    assert failure.value.__cause__.response.status_code == 503
+    assert calls == [payload] and not delays
 
 
 @pytest.mark.asyncio

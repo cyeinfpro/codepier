@@ -569,3 +569,47 @@ async def test_runtime_exec_yield_can_never_outlast_unified_wait(wait):
     else:
         assert len(arrivals) == 1 and value["pending"]
     assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "seconds"),
+    [
+        ("workspace", {"operation": "open"}, 17),
+        ("workspace", {"operation": "status"}, 17),
+        ("workspace", {"operation": "skills"}, 17),
+        ("workspace", {"operation": "project_create"}, 17),
+        ("projects_create", {}, 17),
+        ("project_query", {"operation": "open"}, 17),
+        ("project_query", {"operation": "list"}, 0),
+        ("workspace", {"operation": "help"}, 0),
+        ("workspace", {}, 0),
+        ("workspace", {"operation": []}, 0),  # validation reports malformed input
+        ("process", {"operation": "validate"}, 17),
+        ("process", {"operation": "wait"}, 5),
+        ("process", {"operation": "wait", "wait_seconds": 0}, 0),
+        ("task_query", {"operation": "wait"}, 5),
+        ("task_query", {"operation": "wait", "wait_seconds": 0}, 0),
+        ("computer", {"operation": "observe"}, 17),
+        ("computer", {}, 17),
+        ("browser", {}, 17),
+        ("exec", {"yield_seconds": 0}, 0),
+        ("exec", {"options": {"yield_seconds": 0}}, 0),
+    ],
+)
+def test_core_facade_wait_budget_follows_backend_without_overriding_zero(name, arguments, seconds):
+    from types import SimpleNamespace
+    from hub.mcp import _expected_wait_seconds
+
+    runtime = SimpleNamespace(wait_seconds=17)
+    assert _expected_wait_seconds(name, arguments, None, runtime) == seconds
+
+
+@pytest.mark.parametrize("wait", [0, 1])
+def test_unified_explicit_wait_takes_precedence_over_facade_backend(wait):
+    from types import SimpleNamespace
+    from hub.mcp import _expected_wait_seconds
+
+    plan = u.translate("query", {"action": "project", "view": "open", "project": "p", "wait": wait})
+    assert plan.args["operation"] == "open"
+    runtime = SimpleNamespace(wait_seconds=17)
+    assert _expected_wait_seconds(plan.tool, plan.args, plan, runtime) == wait

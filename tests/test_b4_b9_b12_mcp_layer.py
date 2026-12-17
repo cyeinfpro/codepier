@@ -915,6 +915,32 @@ async def test_cancelled_metering_never_mutates_finished_trace():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("loop_offset", [-3600, 3600])
+async def test_observer_deadline_uses_the_runtime_clock(monkeypatch, loop_offset):
+    from hub import mcp_streams
+    from hub.runtime import Runtime, call_wait_deadline
+
+    # Event loops may pick a different epoch from time.monotonic(). Keep the
+    # real test runner's clock untouched and simulate that difference locally.
+    loop = asyncio.get_running_loop()
+    clock = SimpleNamespace(time=lambda: time.monotonic() + loop_offset, call_later=loop.call_later)
+    monkeypatch.setattr(mcp_streams, "asyncio", SimpleNamespace(
+        current_task=asyncio.current_task, Event=asyncio.Event, get_running_loop=lambda: clock,
+    ))
+    streams = Streams(grace_seconds=5)
+    request = SimpleNamespace(headers={})
+    principal = SimpleNamespace(space_id="s", user_id="u", grant_id="g")
+    outer = call_wait_deadline.get()
+    for wait in (0, 2):
+        start = time.monotonic()
+        with streams.observe(request, principal, "id", wait, loop.create_future()):
+            remaining = Runtime._response_budget(30)
+            assert max(0, wait - (time.monotonic() - start)) <= remaining <= wait
+        assert call_wait_deadline.get() == outer
+        assert not streams._pending_cancels
+
+
+@pytest.mark.asyncio
 async def test_sse_promotion_transfers_observer_slot_without_double_counting():
     from types import SimpleNamespace
     from hub.mcp_streams import Streams
