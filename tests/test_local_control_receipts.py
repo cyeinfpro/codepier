@@ -2,8 +2,6 @@
 import asyncio
 import hashlib
 import json
-import sqlite3
-import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -20,13 +18,8 @@ IDENTIFIER = hashlib.sha256(('local-control:' + BODY['idempotency_key']).encode(
 
 @pytest.fixture
 def local(tmp_path):
-    journal = Journal.__new__(Journal)
-    journal.lock = threading.RLock()
-    journal.db = sqlite3.connect(':memory:')
-    journal.db.row_factory = sqlite3.Row
-    journal.db.execute("""CREATE TABLE calls (id TEXT PRIMARY KEY, fingerprint TEXT,
-        status TEXT, result TEXT, acked INTEGER DEFAULT 0, at REAL, tool TEXT,
-        output TEXT DEFAULT '', output_seq INTEGER DEFAULT 0)""")
+    # Exercise the real schema and synchronization primitives in a temporary directory.
+    journal = Journal(tmp_path / 'journal')
     project = dict(id='fixture-project', alias='fixture', device_id='fixture-device', root='/fixture')
     action = AsyncMock(return_value={'paused': True})
     agent = SimpleNamespace(state_dir=tmp_path, config={'integrations': {'local_control': True}},
@@ -68,9 +61,12 @@ async def test_control_cancel_persists_uncertainty_and_does_not_replay(local):
         await asyncio.Event().wait()
     action = local.agent.integrations.control.action
     action.side_effect = interrupted
-    task = asyncio.create_task(local.route('/control', BODY))
-    await started.wait()
-    task.cancel()
+    # Surface startup exceptions immediately instead of waiting for an event
+    # that a failed control can never signal. Also bound a silent early return.
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        task = group.create_task(local.route('/control', BODY))
+        await started.wait()
+        task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     status = local.agent.journal.status(IDENTIFIER)
@@ -131,9 +127,10 @@ async def test_cancelled_http_control_closes_connection_and_task_tracking(local)
         await asyncio.Event().wait()
     local.agent.integrations.control.action.side_effect = interrupted
     reader, writer, writes = http_fixture(local)
-    task = asyncio.create_task(local.client(reader, writer))
-    await started.wait()
-    task.cancel()
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        task = group.create_task(local.client(reader, writer))
+        await started.wait()
+        task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     assert writer.close.called and task not in local.tasks
