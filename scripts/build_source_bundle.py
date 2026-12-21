@@ -291,6 +291,7 @@ PUBLIC_DOCS = {
     "docs/FAQ.md",
     "docs/INTEGRATIONS-20260917.md",
     "docs/LONG_OPERATIONS.md",
+    "docs/MCP_RELIABILITY.md",
     "docs/MCP-WORKSPACE-DASHBOARD-20260917.md",
     "docs/PANEL_UPDATE.md",
     "docs/RELEASING.md",

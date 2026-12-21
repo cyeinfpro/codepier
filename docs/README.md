@@ -42,6 +42,7 @@
 - [Telegram 与微信协作室同步](TELEGRAM_ROOM_SYNC.md)：本人私聊、独立投递与逐文件批准
 - [面板更新与备份](PANEL_UPDATE.md)
 - [长任务与回执恢复](LONG_OPERATIONS.md)
+- [MCP 可靠性与跨层验收](MCP_RELIABILITY.md)：定位延迟、持久回执、Git 未知状态、权限和终端验收
 - [操作历史隐私与保留边界](OPERATION_HISTORY_PRIVACY.md)
 - [VPS 连接](VPS.md)
 - [Web SSH 运维与故障处理](WEB_SSH_OPERATIONS.md)：浏览器终端、断线恢复、持久会话、容量与升级门禁

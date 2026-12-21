@@ -266,6 +266,54 @@ def test_discovery_follows_scopes():
     assert 'gui' in list(ut.directory({'read', 'computer'})['act'])
 
 
+@pytest.mark.parametrize('extra', [(), ('write',), ('execute',), ('computer',),
+                                   ('write', 'execute'), ('write', 'computer'),
+                                   ('execute', 'computer'), ('write', 'execute', 'computer')])
+@pytest.mark.parametrize('collaboration', [False, True])
+def test_fixed_tool_auth_matches_advertised_action_views(extra, collaboration):
+    scopes = {'read', *extra}
+    directory = ut.directory(scopes, collaboration=collaboration)
+    registered = catalogs()
+    for item in ut.tool_definitions(scopes, collaboration=collaboration):
+        tool = item['name']
+        hints = item['_meta']['codepier/actionScopes']
+        assert hints['base'] == 'read'
+        needed = set()
+        for action, views in directory[tool].items():
+            for view in views:
+                facade, operation = u.ACTIONS[tool][action][view]
+                if facade in u.COLLAB_TOOLS or action == 'help':
+                    expected = 'read'
+                elif (action, view) == ('baseline', 'open'):
+                    expected = 'write'  # translates to open_workspace(capture_baseline=True)
+                elif facade in u.STANDALONE_TOOLS:
+                    expected = TOOLS[facade].scope
+                else:
+                    target = registered[facade][operation or u.IMPLICIT_OPERATION[facade]]
+                    expected = TOOLS[target].scope
+                declared = hints['byAction'].get(action, 'read')
+                if isinstance(declared, dict):
+                    declared = declared.get(view, 'read')
+                assert declared == expected, (tool, action, view)
+                needed.add(('read',) if expected == 'read' else ('read', expected))
+        schemes = item['securitySchemes']
+        assert schemes == item['_meta']['securitySchemes']
+        assert all(entry['type'] == 'oauth2' for entry in schemes)
+        assert {tuple(entry['scopes']) for entry in schemes} == needed
+        assert all(set(entry['scopes']) <= scopes for entry in schemes)
+
+
+def test_role_catalog_keeps_one_role_oauth_scope_and_no_fixed_scopes():
+    from shared.role_contracts import ROLE_SCOPE
+
+    items = ut.tool_definitions(authorization='role', collaboration=True)
+    for item in items:
+        assert item['securitySchemes'] == item['_meta']['securitySchemes'] == [
+            {'type': 'oauth2', 'scopes': [ROLE_SCOPE]}]
+        assert 'codepier/actionScopes' not in item['_meta']
+    assert 'project_create' in items[1]['inputSchema']['properties']['action']['enum']
+
+
 class FakeStore:
     def encrypt(self, value):
         return base64.urlsafe_b64encode(value[::-1].encode()).decode()

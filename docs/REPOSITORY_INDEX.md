@@ -2,6 +2,15 @@
 
 这些文件用于源码维护，不进入公开安装包；历史归档只代表记录当时的结论。
 
+
+## Web SSH 历史设计与验收约定
+
+- [终端文件投放与托管聊天草稿](WEB_SSH_FILE_DROP_DRAFT_DESIGN_20261123.md)
+- [Hub 直连方案及信任、准入边界](WEB_SSH_HUB_DIRECT_MIGRATION_20261123.md)
+- [直连架构下的环境准备方案](WEB_SSH_VPS_ENVIRONMENT_READINESS_20261123.md)
+
+以上三份历史方案不代表现行功能。现有配置、上线及故障处理以 [Web SSH 运维与验收手册](WEB_SSH_OPERATIONS.md) 为准；当前可复现的诊断与测试见 [MCP 可靠性与跨层验收](MCP_RELIABILITY.md)。
+
 - [全站 UI/UX 系统重整设计（2026-11-14）](UI_UX_SYSTEM_REDESIGN_2026-11-14.md)
 
 - [PROJECT_AUDIT_2026-11-11](PROJECT_AUDIT_2026-11-11.md)
