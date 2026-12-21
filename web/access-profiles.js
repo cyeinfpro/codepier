@@ -171,6 +171,7 @@ window.CodePierProfiles = (() => {
       fields = $("[data-profile-permissions]", dialog);
     const roleScope = "codepier.role_access",
       roleOnly = requested.length === 1 && requested[0] === roleScope;
+    const selectable = (defaults.oauth?.selectable || requested).filter((s) => allScopes.includes(s));
     $$("option", select).forEach((option) => {
       const p = profiles.find((x) => x.id === option.value);
       if (p && roleOnly && (!p.role_id || !p.role?.enabled))
@@ -188,16 +189,16 @@ window.CodePierProfiles = (() => {
       } else if (!profile) {
         fields.innerHTML = permissionsHTML(
           S.projects,
-          requested.filter((s) => allScopes.includes(s)),
+          selectable,
           defaults,
         );
       } else {
         const projects = S.projects.filter(
           (p) => profile.all_projects || profile.projects.includes(p.id),
         );
-        const scopes = requested.filter((s) => profile.scopes.includes(s));
+        const scopes = selectable.filter((s) => profile.scopes.includes(s));
         fields.innerHTML = permissionsHTML(projects, scopes, {
-          developer_scopes: false,
+          oauth: defaults.oauth,
           all_projects: false,
         });
         if (!profile.all_projects) {

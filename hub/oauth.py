@@ -32,11 +32,45 @@ from hub import iam, grant_expiry, oauth_lifetime
 # Discovery must never combine mutually exclusive fixed and role modes. MCP
 # clients may request every scope advertised by protected-resource metadata.
 LEGACY_OAUTH_SCOPES = ["read", "write", "execute", "computer"]
+FIXED_SCOPES = frozenset(LEGACY_OAUTH_SCOPES)
 
 
 LOGGER = logging.getLogger("uvicorn.error")
 
 DCR_CLIENT_LIMIT = 4096
+
+
+def registration_scopes(declared):
+    registered = None
+    if declared not in (None, ""):
+        if not isinstance(declared, str) or len(declared) > 512:
+            raise DevError("INVALID_CLIENT_METADATA", "scope 必须是空格分隔的权限名")
+        registered = set(declared.split())
+        fixed = registered & FIXED_SCOPES
+        if (
+            not registered
+            or not registered <= FIXED_SCOPES | {ROLE_SCOPE}
+            or fixed
+            and "read" not in fixed
+        ):
+            raise DevError("INVALID_CLIENT_METADATA", "客户端登记的 OAuth 范围不受支持")
+    return registered
+
+
+def requested_scopes(raw, declared):
+    registered = set(json.loads(declared)) if declared is not None else None
+    defaults = registered & FIXED_SCOPES or {ROLE_SCOPE} if registered is not None else FIXED_SCOPES
+    # Omission offers the configured default; it never grants it. Keep the
+    # exact request independently of which permissions the owner picks.
+    scopes = set((raw if raw is not None else " ".join(sorted(defaults))).split())
+    if scopes != {ROLE_SCOPE} and (not scopes <= FIXED_SCOPES or "read" not in scopes):
+        raise DevError(
+            "INVALID_SCOPE",
+            "使用传统 read/write/execute/computer，或单独申请 codepier.role_access；两种模式不能混用",
+        )
+    if registered is not None and not scopes <= registered:
+        raise DevError("INVALID_SCOPE", "客户端未登记此 OAuth 范围，请使用支持所需权限的连接")
+    return scopes
 
 
 class OAuth:
@@ -109,7 +143,11 @@ class OAuth:
 
     def auth_request(self, params, *, validate_only=False):
         client_id = params.get("client_id", "")
-        client = self.store.one("SELECT * FROM oauth_clients WHERE id=?", (client_id,))
+        client = self.store.one(
+            "SELECT c.*,s.scopes AS registered_scopes FROM oauth_clients c "
+            "LEFT JOIN oauth_client_scopes s ON s.client_id=c.id WHERE c.id=?",
+            (client_id,),
+        )
         if not client:
             raise DevError("INVALID_CLIENT", "未知 OAuth 客户端")
         redirect = params.get("redirect_uri", "")
@@ -141,18 +179,7 @@ class OAuth:
         resource = params.get("resource", self.resource())
         if resource != self.resource():
             raise DevError("INVALID_TARGET", "资源标识不匹配")
-        # Omitted scope offers fixed choices; it does not grant them. Explicit
-        # narrow requests remain narrow, and consent still enforces this ceiling.
-        scopes = params.get("scope", " ".join(LEGACY_OAUTH_SCOPES)).split()
-        if set(scopes) != {ROLE_SCOPE} and (
-            not scopes
-            or not set(scopes).issubset({"read", "write", "execute", "computer"})
-            or "read" not in scopes
-        ):
-            raise DevError(
-                "INVALID_SCOPE",
-                "使用传统 read/write/execute/computer，或单独申请 codepier.role_access；两种模式不能混用",
-            )
+        scopes = requested_scopes(params.get("scope"), client["registered_scopes"])
         state = params.get("state", "")
         if len(state) > 2048:
             raise DevError("INVALID_STATE", "state 过长")
@@ -167,7 +194,7 @@ class OAuth:
                 redirect,
                 challenge,
                 state,
-                json.dumps(sorted(set(scopes))),
+                json.dumps(sorted(scopes)),
                 resource,
                 time.time() + 600,
             ),
@@ -210,7 +237,10 @@ class OAuth:
 
     def get_request(self, id):
         row = self.store.one(
-            "SELECT r.*,c.name AS client_name FROM oauth_requests r JOIN oauth_clients c ON c.id=r.client_id WHERE r.id=? AND r.used=0 AND r.expires>?",
+            "SELECT r.*,c.name AS client_name,s.scopes AS registered_scopes "
+            "FROM oauth_requests r JOIN oauth_clients c ON c.id=r.client_id "
+            "LEFT JOIN oauth_client_scopes s ON s.client_id=c.id "
+            "WHERE r.id=? AND r.used=0 AND r.expires>?",
             (id, time.time()),
         )
         if not row:
@@ -221,7 +251,23 @@ class OAuth:
             )
         return row
 
-    def bound_request(self, identifier, request, principal, *, select_space=False):
+    def selectable_scopes(self, row, principal):
+        requested = set(json.loads(row["scopes"]))
+        registered = row["registered_scopes"]
+        # OAuth 2.0 (RFC 6749 §3.3) permits different scopes at the resource
+        # owner's direction. Only offer this to a Space owner and only where
+        # the client registered the supported scope set (RFC 7591 §2).
+        if (
+            requested != {ROLE_SCOPE}
+            and registered is not None
+            and principal.admin
+            and iam.membership(self.store, principal.user_id, principal.space_id)["level"]
+            == "owner"
+        ):
+            return requested | (set(json.loads(registered)) & FIXED_SCOPES)
+        return requested
+
+    def bound_request(self, identifier, request, principal, *, select_space=False, row=None):
         """Pin consent to the authenticated human and browser session.
 
         A Space selection can change only while rendering a fresh consent page
@@ -229,7 +275,8 @@ class OAuth:
         Client identifiers or OAuth scopes never confer Space membership.
         """
         session = self.auth.session(request)
-        row = self.get_request(identifier)
+        if row is None:
+            row = self.get_request(identifier)
         if row["bound_user_id"] is not None and (
             row["bound_user_id"] != principal.user_id
             or row["bound_session_hash"] != session["id_hash"]
@@ -286,6 +333,84 @@ class OAuth:
         if any(len(v) != 1 for v in values.values()):
             raise DevError("INVALID_REQUEST", "参数不能重复")
         return {k: v[0] for k, v in values.items()}
+
+    def save_client(self, id, name, redirects, registered):
+        self.store.execute(
+            "INSERT INTO oauth_clients VALUES (?,?,?,?)",
+            (id, name, json.dumps(redirects), time.time()),
+        )
+        if registered is not None:
+            self.store.execute(
+                "INSERT INTO oauth_client_scopes VALUES (?,?)",
+                (id, json.dumps(sorted(registered))),
+            )
+
+    def consent_scope_context(self, id, request, principal, scopes, mode, confirmed):
+        """Check selected scopes under the same write lock as consent."""
+        row = self.get_request(id)
+        requested = set(json.loads(row["scopes"]))
+        extra = set(scopes) - requested
+        reviewed = row["bound_user_id"] is not None
+        row = self.bound_request(id, request, principal, row=row)
+        if extra:
+            if mode != "fixed" or not set(scopes) <= self.selectable_scopes(row, principal):
+                raise DevError(
+                    "INVALID_SCOPE",
+                    "当前连接不能授予所选的未申请权限，请从客户端发起补授权",
+                )
+            if not reviewed:
+                raise DevError(
+                    "CONSENT_REVIEW_REQUIRED",
+                    "请先在面板打开授权页面并核对所选权限",
+                    409,
+                )
+            if (
+                not isinstance(confirmed, list)
+                or any(not isinstance(s, str) for s in confirmed)
+                or len(confirmed) != len(extra)
+                or set(confirmed) != extra
+            ):
+                raise DevError("EXTRA_SCOPE_CONFIRMATION_REQUIRED", "请明确确认本次未申请的权限")
+        return row, requested, extra
+
+    def redeem_code(self, form):
+        verifier = form.get("code_verifier", "")
+        if not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier):
+            return JSONResponse({"error": "invalid_grant"}, status_code=400)
+        challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+            .rstrip(b"=")
+            .decode()
+        )
+        with self.store.transaction():
+            row = self.store.db.execute(
+                "SELECT c.*,g.revoked,g.scopes FROM oauth_codes c "
+                "JOIN grants g ON g.id=c.grant_id WHERE c.hash=?",
+                (digest(form.get("code", "")),),
+            ).fetchone()
+            if (
+                not row
+                or row["revoked"]
+                or row["expires"] <= time.time()
+                or row["client_id"] != form.get("client_id")
+                or row["redirect_uri"] != form.get("redirect_uri")
+                or row["resource"] != self.resource()
+                or not hmac.compare_digest(row["challenge"], challenge)
+            ):
+                return JSONResponse({"error": "invalid_grant"}, status_code=400)
+            # Code exchange normally omits scope. If a client
+            # supplies its own ceiling, do not give it a token
+            # with permissions outside that ceiling.
+            if "scope" in form and not set(json.loads(row["scopes"])) <= set(form["scope"].split()):
+                return JSONResponse(
+                    {
+                        "error": "invalid_scope",
+                        "error_description": "Client scope excludes part of the consented grant.",
+                    },
+                    status_code=400,
+                )
+            self.store.db.execute("DELETE FROM oauth_codes WHERE hash=?", (row["hash"],))
+            return self.new_tokens(row["grant_id"])
 
     def routes(self):
         router = self.router
@@ -353,6 +478,7 @@ class OAuth:
                         "INVALID_CLIENT_METADATA",
                         "仅支持 public client + PKCE；token_endpoint_auth_method=none",
                     )
+                registered = registration_scopes(body.get("scope"))
                 id = token(24)
                 with self.store.transaction():
                     # Expire unused registrations only. Existing grants, pending
@@ -373,15 +499,17 @@ class OAuth:
                             "Client registration capacity reached; retry later",
                             429,
                         )
-                    self.store.execute(
-                        "INSERT INTO oauth_clients VALUES (?,?,?,?)",
-                        (id, name, json.dumps(redirects), time.time()),
-                    )
+                    self.save_client(id, name, redirects, registered)
                 return JSONResponse(
                     {
                         "client_id": id,
                         "client_name": name,
                         "redirect_uris": redirects,
+                        **(
+                            {"scope": " ".join(sorted(registered))}
+                            if registered is not None
+                            else {}
+                        ),
                         "token_endpoint_auth_method": "none",
                         "grant_types": ["authorization_code", "refresh_token"],
                         "response_types": ["code"],
@@ -421,6 +549,7 @@ class OAuth:
                 self.store.db.execute("BEGIN IMMEDIATE")
                 principal = self.auth.panel(request)
                 row = self.bound_request(id, request, principal, select_space=True)
+                selectable = self.selectable_scopes(row, principal)
             return {
                 "id": id,
                 "space_id": principal.space_id,
@@ -430,6 +559,7 @@ class OAuth:
                 "client_id": row["client_id"],
                 "redirect_uri": row["redirect_uri"],
                 "scopes": json.loads(row["scopes"]),
+                "selectable_scopes": sorted(selectable),
                 "resource": row["resource"],
                 "expires": row["expires"],
             }
@@ -440,17 +570,13 @@ class OAuth:
             body = await self.json_object(request)
 
             def finish():
-                # Parsing yields; re-read the session before deciding whose consent this is.
-                with self.store.lock, self.store.db:
-                    self.store.db.execute("BEGIN IMMEDIATE")
-                    principal = self.auth.panel(request, True)
-                    row = self.bound_request(id, request, principal)
                 if type(body.get("allow")) is not bool:
                     raise DevError("INVALID_REQUEST", "allow 必须为布尔值")
                 if body.get("allow") is not True:
                     with self.store.lock, self.store.db:
+                        self.store.db.execute("BEGIN IMMEDIATE")
                         principal = self.auth.panel(request, True)
-                        self.bound_request(id, request, principal)
+                        row = self.bound_request(id, request, principal)
                         used = self.store.db.execute(
                             "UPDATE oauth_requests SET used=1 WHERE id=? AND used=0 AND expires>?",
                             (id, time.time()),
@@ -471,10 +597,11 @@ class OAuth:
                     raise DevError("INVALID_CONSENT", "外部 MCP 同意必须为布尔值")
                 if (
                     not isinstance(scopes, list)
+                    or len(scopes) > len(FIXED_SCOPES)
                     or any(not isinstance(x, str) for x in scopes)
-                    or not set(scopes).issubset(set(json.loads(row["scopes"])))
+                    or len(set(scopes)) != len(scopes)
                 ):
-                    raise DevError("INVALID_SCOPE", "不得超出客户端申请的 OAuth 范围")
+                    raise DevError("INVALID_SCOPE", "请选择有效的 OAuth 范围")
                 if mode == "role":
                     if (
                         scopes != [ROLE_SCOPE]
@@ -486,26 +613,19 @@ class OAuth:
                             "角色授权仅使用 codepier.role_access；项目范围由角色政策决定",
                         )
                     projects = []
-                elif (
-                    mode == "fixed"
-                    and "read" in scopes
-                    and set(scopes) <= {"read", "write", "execute", "computer"}
-                ):
-                    projects = project_selection(
-                        self.store,
-                        projects,
-                        body.get("all_projects", False),
-                        space_id=principal.space_id,
-                    )
-                else:
+                elif mode != "fixed" or "read" not in scopes or not set(scopes) <= FIXED_SCOPES:
                     raise DevError("INVALID_SCOPE", "请明确选择传统固定授权或动态角色授权")
                 expires = grant_expiry.expiration(body.get("days", 30))
                 profile_id = body.get("profile_id")
                 gid, code = token(16), token()
                 with self.store.lock, self.store.db:
                     self.store.db.execute("BEGIN IMMEDIATE")
+                    # Revalidate the session, Space, owner and choices under the
+                    # same write lock that consumes this one-time consent.
                     principal = self.auth.panel(request, True)
-                    row = self.bound_request(id, request, principal)
+                    row, requested, extra = self.consent_scope_context(
+                        id, request, principal, scopes, mode, body.get("confirmed_extra_scopes")
+                    )
                     role_id = None
                     if mode == "role":
                         role = validate_role_consent(
@@ -519,6 +639,12 @@ class OAuth:
                         )
                         role_id = role["id"]
                     else:
+                        projects = project_selection(
+                            self.store,
+                            projects,
+                            body.get("all_projects", False),
+                            space_id=principal.space_id,
+                        )
                         validate_profile_consent(
                             self.store,
                             principal.user_id,
@@ -606,6 +732,8 @@ class OAuth:
                     detail={
                         "grant_id": gid,
                         "scopes": scopes,
+                        "requested_scopes": sorted(requested),
+                        "owner_selected_extra_scopes": sorted(extra),
                         "projects": projects,
                         "profile_id": profile_id,
                         "authorization_mode": mode,
@@ -639,33 +767,9 @@ class OAuth:
                     if form.get("resource", self.resource()) != self.resource():
                         return JSONResponse({"error": "invalid_target"}, status_code=400)
                     if form.get("grant_type") == "authorization_code":
-                        verifier = form.get("code_verifier", "")
-                        if not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier):
-                            return JSONResponse({"error": "invalid_grant"}, status_code=400)
-                        challenge = (
-                            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
-                            .rstrip(b"=")
-                            .decode()
-                        )
-                        with self.store.transaction():
-                            row = self.store.db.execute(
-                                "SELECT c.*,g.revoked FROM oauth_codes c JOIN grants g ON g.id=c.grant_id WHERE c.hash=?",
-                                (digest(form.get("code", "")),),
-                            ).fetchone()
-                            if (
-                                not row
-                                or row["revoked"]
-                                or row["expires"] <= time.time()
-                                or row["client_id"] != form.get("client_id")
-                                or row["redirect_uri"] != form.get("redirect_uri")
-                                or row["resource"] != self.resource()
-                                or not hmac.compare_digest(row["challenge"], challenge)
-                            ):
-                                return JSONResponse({"error": "invalid_grant"}, status_code=400)
-                            self.store.db.execute(
-                                "DELETE FROM oauth_codes WHERE hash=?", (row["hash"],)
-                            )
-                            result = self.new_tokens(row["grant_id"])
+                        result = self.redeem_code(form)
+                        if isinstance(result, JSONResponse):
+                            return result
                     elif form.get("grant_type") == "refresh_token":
                         # Durable compatibility for credentials valid at upgrade.
                         # The whole lookup/reply is serialized across DB writers.

@@ -5468,6 +5468,11 @@ body.ui-keyboard-open .modal-editor .modal-footer {
   }
 }
 
+/* Distinguish the requested and available scopes without hiding choices. */
+.oauth-scope-list .check small {
+  display: block;
+}
+
 /* SITE-29: OAuth 2.1 consent bottom sheet at <= 640px. */
 @media (max-width: 640px) {
   .modal-backdrop:has(.oauth-consent-modal) {
@@ -5497,13 +5502,9 @@ body.ui-keyboard-open .modal-editor .modal-footer {
     width: 100%;
     min-height: var(--ui-touch-target);
   }
-  .oauth-consent-modal #allow-dev,
   .oauth-consent-modal #allow-consent {
     order: -2;
     min-height: 48px;
-  }
-  .oauth-consent-modal #allow-read {
-    order: -1;
   }
   .oauth-consent-modal #deny-consent {
     order: 1;

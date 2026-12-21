@@ -99,10 +99,13 @@ def test_oauth_defaults_never_include_unrequested_scopes_or_submit_without_click
     page.evaluate('(id)=>consentModal(id)', request_id)
     # Retired server-side defaults never preselect all projects.
     expect(page.locator('.modal [name="all_projects"]')).not_to_be_checked()
-    expect(page.locator('.modal [name="scope"]')).to_have_count(1)
+    expect(page.locator('.modal [name="scope"]')).to_have_count(4)
     expect(page.locator('.modal [name="scope"][value="read"]')).to_be_checked()
-    expect(page.locator('#allow-read')).to_be_visible()
-    expect(page.locator('#allow-dev')).to_have_count(0)
+    for scope in ("write", "execute", "computer"):
+        field = page.locator(f'.modal [name="scope"][value="{scope}"]')
+        expect(field).to_be_disabled()
+        expect(field).not_to_be_checked()
+    expect(page.locator('#allow-consent')).to_be_visible()
     assert not decisions
     # Consent is pinned to the browser session that displayed it. Another
     # administrator session must not be allowed to take over that transaction.

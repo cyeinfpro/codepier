@@ -7,8 +7,8 @@
       "bytes": 2382
     },
     "access-profiles.js": {
-      "sha256": "e8f9d274641bb25827a933d7dd6537e361dba6a56667cf0d0e1deb32804f575d",
-      "bytes": 16856
+      "sha256": "44e7fb5420037888eada6ab0dcbd539404b4d72f6281e36de32147dd7c30557c",
+      "bytes": 16922
     },
     "access.js": {
       "sha256": "9ba928206d05041dd7bbb4c1778e82f33f2533eb0d04e0d5a18cac22805b461f",
@@ -27,8 +27,8 @@
       "bytes": 23018
     },
     "app.js": {
-      "sha256": "dde12faf7c0ae65bb93675b6241ba67ef94e5c6f0cc04808c03a4177cb94f741",
-      "bytes": 179225
+      "sha256": "3dbae91147d02dc9261175b359ac45ea194af61c8b6c6678b9107a9b74fa0637",
+      "bytes": 179060
     },
     "appearance.js": {
       "sha256": "c62c6dbe6c731e82c69b11c29f0d31c3ac7066f5d9c18d933dddcf6f1c3e919c",
@@ -219,8 +219,8 @@
       "bytes": 8059
     },
     "styles.css": {
-      "sha256": "b104b202ed435f501aacf0aa94d01bf6ad5c86c4bb5e407cd1e0c564e1a27e6d",
-      "bytes": 125367
+      "sha256": "8d07470896cbc8de7f8ec6714fa00ff23205f19a790efde2f24600a8ee63e27c",
+      "bytes": 125407
     },
     "token-usage.css": {
       "sha256": "3cf3b525233fb1d7eef87f1d6d9ba2afd7a0ba50edb6eaa7010cc73d1946e1f6",

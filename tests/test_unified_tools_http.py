@@ -1,5 +1,6 @@
 """End-to-end: the default catalog is query/act/get_profile and calls reach the same handlers."""
 import json
+import re
 
 import pytest
 
@@ -31,6 +32,46 @@ def test_default_catalog_is_unified_and_small(api, modern):  # noqa: F811
     assert len(json.dumps(result['tools'], ensure_ascii=False)) <= 12_000
     legacy = structured(call(client, credential, 'tools/list', query='?profile=core', modern=modern))
     assert {'workspace', 'read', 'process', 'project_query'} <= {tool['name'] for tool in legacy['tools']}
+
+
+@pytest.mark.parametrize('modern', [False, True])
+def test_act_scope_metadata_follows_the_requesting_connection(api, modern):  # noqa: F811
+    _, client, read_pat = api
+    examples = [('write', 'edit'), ('execute', 'exec'), ('computer', 'gui')]
+    for capability, action in examples:
+        response = client.post('/api/grants', json={
+            'label': 'catalog-' + capability, 'scopes': ['read', capability],
+            'projects': ['project'],
+        })
+        assert response.status_code == 200, response.text
+        token = response.json()['token']
+        listed = structured(call(client, token, 'tools/list', modern=modern))['tools']
+        act = next(item for item in listed if item['name'] == 'act')
+        assert act['securitySchemes'] == act['_meta']['securitySchemes']
+        choices = [entry['scopes'] for entry in act['securitySchemes']]
+        assert ['read', capability] in choices
+        assert all(set(choice) <= {'read', capability} for choice in choices)
+        assert act['_meta']['codepier/actionScopes']['byAction'][action] == capability
+        offered = act['inputSchema']['properties']['action']['enum']
+        assert {name for _, name in examples if name in offered} == {action}
+    # Listing as a privileged caller must not pollute subsequent read-only lists.
+    listed = structured(call(client, read_pat, 'tools/list', modern=modern))['tools']
+    limited = next((item for item in listed if item['name'] == 'act'), None)
+    if limited:  # Collaboration may expose read-scoped, resource-guarded actions.
+        assert limited['securitySchemes'] == [{'type': 'oauth2', 'scopes': ['read']}]
+        assert not ({name for _, name in examples}
+                    & set(limited['inputSchema']['properties']['action']['enum']))
+    # Step-up on a stale catalog requests just the capability of the original call.
+    for scope, raw in [
+        ('execute', {'action': 'exec', 'command': 'pwd'}),
+        ('computer', {'action': 'gui', 'view': 'app_open', 'args': {'app': 'Fixture App'}}),
+    ]:
+        result = structured(call(client, read_pat, 'tools/call', {'name': 'act', 'arguments': {
+            'project': 'fixture', 'idempotency_key': 'scope-test-' + scope, **raw,
+        }}, modern=modern))
+        assert result['isError']
+        challenge = result['_meta']['mcp/www_authenticate'][0]
+        assert set(re.search(r'scope="([^"]+)"', challenge).group(1).split()) == {'read', scope}
 
 
 @pytest.mark.parametrize('modern', [False, True])
@@ -98,6 +139,8 @@ def test_native_attachment_catalog_and_source_check(api, modern):  # noqa: F811
         'path': 'fixture.txt', 'expected_sha256': 'a' * 64}}, modern=modern))
     assert blocked['isError']
     assert json.loads(blocked['content'][0]['text'])['error']['code'] == 'INSUFFICIENT_SCOPE'
+    challenge = blocked['_meta']['mcp/www_authenticate'][0]
+    assert set(re.search(r'scope="([^"]+)"', challenge).group(1).split()) == {'read', 'write'}
 
 
 @pytest.mark.parametrize('modern', [False, True])

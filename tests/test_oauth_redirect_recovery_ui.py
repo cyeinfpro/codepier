@@ -44,9 +44,9 @@ def test_browser_recovers_then_requires_login_and_consent(stack, engine):
         page.fill("#username", "admin")
         page.fill("#password", stack.password)
         page.click("#login-form button")
-        expect(page.locator("#allow-read")).to_be_visible()
+        expect(page.locator("#allow-consent")).to_be_visible()
         assert not page.url.startswith(callback)
-        page.click("#allow-read")
+        page.click("#allow-consent")
         page.wait_for_url(callback + "?**")
         query = parse_qs(urlsplit(page.url).query)
         assert query["state"] == [params["state"]]

@@ -523,7 +523,7 @@ def _open_oauth_consent(page, stack) -> None:
     )
     request_id = parse_qs(urlsplit(response.headers["location"]).query)["authorize"][0]
     page.evaluate("(id) => consentModal(id)", request_id)
-    expect(page.locator("#allow-dev")).to_be_visible()
+    expect(page.locator("#allow-consent")).to_be_visible()
 
 
 def _check_vps_modal_invariants(page, label: str) -> None:
@@ -568,13 +568,12 @@ def _check_oauth_and_approval_invariants(page, stack, label: str) -> None:
     expect = _pw().expect
     _open_oauth_consent(page, stack)
     _assert_zero_overflow(page, f"{label}-oauth")
-    _assert_hit_test(page, "#allow-dev", f"{label}-oauth-allow-dev", min_size=40)
-    page.locator("#oauth-options > summary").click()
+    _assert_hit_test(page, "#allow-consent", f"{label}-oauth-allow-consent", min_size=40)
     expect(page.locator("#oauth-days")).to_be_visible()
     assert not _collect_small_inputs(page), (label, _collect_small_inputs(page))
     _assert_zero_overflow(page, f"{label}-oauth-expanded")
     page.evaluate("() => closeModal()")
-    expect(page.locator("#allow-dev")).to_have_count(0)
+    expect(page.locator("#allow-consent")).to_have_count(0)
 
     _navigate_route(page, "overview")
     approval_payload = {

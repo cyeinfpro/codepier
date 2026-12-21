@@ -5,7 +5,7 @@ import hashlib
 import os
 import re
 import uuid
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 from playwright.sync_api import expect, sync_playwright
@@ -89,13 +89,12 @@ def test_oauth_profile_filters_scope_and_project_then_binds_real_token(profiles_
     request_id = parse_qs(urlsplit(response.headers['location']).query)['authorize'][0]
     page.route('http://localhost:12345/callback*', lambda route: route.fulfill(body='Authorized test callback'))
     page.evaluate('(id)=>consentModal(id)', request_id)
-    page.locator('#oauth-options > summary').click()
     expect(page.locator('#access-profile-selector')).to_be_visible()
     page.select_option('#access-profile-selector', profile['id'])
-    expect(page.locator('#allow-read')).to_be_hidden()
-    expect(page.locator('#allow-dev')).to_be_hidden()
     dialog = page.locator('.modal')
-    expect(dialog.locator('[name="scope"][value="execute"]')).to_have_count(0)
+    execute = dialog.locator('[name="scope"][value="execute"]')
+    expect(execute).to_be_disabled()
+    expect(execute.locator('..')).to_contain_text("访问配置不允许")
     expect(dialog.locator('[name="scope"][value="computer"]')).not_to_be_checked()
     expect(dialog.locator('[name="scope"][value="write"]')).not_to_be_checked()
     dialog.locator('[name="scope"][value="write"]').check()
@@ -172,16 +171,15 @@ def test_pairing_scope_choices_are_optional_and_reopen_safely(pairing_page, pair
         page.evaluate("(id)=>consentModal(id)", request_id)
         dialog = page.locator(".modal")
         expect(dialog.locator('[name="scope"][value="read"]')).to_be_checked()
-        if requested != "read":
-            write = dialog.locator('[name="scope"][value="write"]')
-            write.locator('xpath=ancestor::details').locator(':scope > summary').click()
         for scope in ("write", "execute", "computer"):
             field = dialog.locator(f'[name="scope"][value="{scope}"]')
+            expect(field).to_be_visible()
+            expect(field).not_to_be_checked()
             if requested == "read":
-                expect(field).to_have_count(0)
+                expect(field).to_be_disabled()
+                expect(field.locator("..")).to_contain_text("客户端未申请")
             else:
-                expect(field).to_be_visible()
-                expect(field).not_to_be_checked()
+                expect(field).to_be_enabled()
                 field.check()
                 expect(field).to_be_checked()
         assert page.evaluate("document.documentElement.scrollWidth<=innerWidth+1")
@@ -273,4 +271,48 @@ def test_uncertain_profile_update_retries_original_without_overwriting_concurren
     current = stack.must(stack.client.get('/api/access-profiles/' + saved['id']))
     assert current['label'] == label + (' concurrent' if concurrent else ' saved')
     assert current['version'] == saved['version'] + (2 if concurrent else 1)
+    assert not errors, errors
+
+
+
+def test_owner_consents_to_registered_unrequested_scope_from_real_authorize_url(pairing_page, pairing_stack):
+    page, errors = pairing_page
+    stack = pairing_stack
+    callback = "http://localhost:12345/callback"
+    registration = stack.must(stack.client.post("/oauth/register", json={
+        "redirect_uris": [callback], "scope": "read write execute computer",
+    }))
+    verifier = "v" * 64
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    page.route(callback + "*", lambda route: route.fulfill(body="Synthetic OAuth callback"))
+    page.goto(stack.url + "/oauth/authorize?" + urlencode({
+        "response_type": "code", "client_id": registration["client_id"], "redirect_uri": callback,
+        "code_challenge_method": "S256", "code_challenge": challenge, "resource": stack.url + "/mcp",
+        "scope": "read", "state": "exact-browser-state",
+    }))
+    modal = page.locator(".oauth-consent-modal")
+    expect(modal.locator('[name="scope"]')).to_have_count(4)
+    expect(modal.locator('[name="scope"][value="read"]')).to_be_checked()
+    for scope in ("write", "execute", "computer"):
+        field = modal.locator(f'[name="scope"][value="{scope}"]')
+        expect(field).to_be_visible()
+        expect(field).to_be_enabled()
+        expect(field).not_to_be_checked()
+        expect(field.locator("..")).to_contain_text("客户端未申请")
+    modal.locator('[name="scope"][value="write"]').check()
+    expect(modal.locator("#allow-consent")).to_contain_text("含额外权限")
+    with page.expect_response(lambda r: r.url.endswith("/decide")) as received:
+        modal.locator("#allow-consent").click()
+    result = received.value
+    assert result.status == 200, result.text()
+    assert result.request.post_data_json["scopes"] == ["read", "write"]
+    assert result.request.post_data_json["confirmed_extra_scopes"] == ["write"]
+    page.wait_for_url(callback + "?**")
+    redirected = parse_qs(urlsplit(page.url).query)
+    assert redirected["state"] == ["exact-browser-state"]
+    tokens = stack.must(stack.client.post("/oauth/token", data={
+        "grant_type": "authorization_code", "code": redirected["code"][0],
+        "client_id": registration["client_id"], "redirect_uri": callback, "code_verifier": verifier,
+    }))
+    assert tokens["scope"] == "read write"
     assert not errors, errors

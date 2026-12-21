@@ -232,8 +232,11 @@ def test_presentation_drops_duplicates_only():
         'action': 'job', 'view': 'wait', 'ids': ['x']}}
 
 
-def test_catalog_is_small_and_annotated():
-    definitions = ut.tool_definitions(None, collaboration=True)
+@pytest.mark.parametrize(("mode", "query_count", "act_count"), [
+    ("fixed", 28, 26), ("role", 29, 27),
+])
+def test_catalog_is_small_and_annotated(mode, query_count, act_count):
+    definitions = ut.tool_definitions(None, collaboration=True, authorization=mode)
     assert [item['name'] for item in definitions] == ['query', 'act']
     from shared.contracts import tool_definitions as legacy_definitions
     identity = [item for item in legacy_definitions() if item['name'] == 'get_profile']
@@ -241,8 +244,12 @@ def test_catalog_is_small_and_annotated():
     assert size <= 10_000, size
     query, act = definitions
     assert query['annotations']['readOnlyHint'] is True and act['annotations']['readOnlyHint'] is False
-    assert len(query['inputSchema']['properties']['action']['enum']) == 29
-    assert len(act['inputSchema']['properties']['action']['enum']) == 27
+    query_actions = query['inputSchema']['properties']['action']['enum']
+    act_actions = act['inputSchema']['properties']['action']['enum']
+    assert len(query_actions) == query_count and len(act_actions) == act_count
+    # These require dynamic-role capabilities, not a fixed OAuth token.
+    assert ('devices' in query_actions) == (mode == 'role')
+    assert ('project_create' in act_actions) == (mode == 'role')
     assert 'outputSchema' not in query
 
 

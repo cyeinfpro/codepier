@@ -75,31 +75,93 @@ def runtime_directory(runtime, scopes):
     return directory(scopes, collaboration=bool(collaboration and collaboration.config.enabled))
 
 
+def _fixed_tool_auth(tool, actions, projections):
+    """Describe the visible routes, not a union of powers every call must obtain.
+
+    Each directory is the real discovery projection for read plus ONE capability.
+    Looking in the base directory first preserves legitimate read-only routes
+    (including collaboration, where business-level permissions apply separately).
+    """
+    by_action, needed = {}, set()
+    for action, views in actions.items():
+        view_scopes = {
+            view: next(
+                scope
+                for scope, projection in projections.items()
+                if view in projection[tool].get(action, ())
+            )
+            for view in views
+        }
+        values = set(view_scopes.values())
+        needed.update(values)
+        if values != {"read"}:
+            by_action[action] = (
+                next(iter(values))
+                if len(values) == 1
+                else {view: scope for view, scope in view_scopes.items() if scope != "read"}
+            )
+    schemes = [
+        {"type": "oauth2", "scopes": ["read"] if scope == "read" else ["read", scope]}
+        for scope in projections
+        if scope in needed
+    ]
+    # byAction is the extra capability for an action (or only its listed views).
+    # Unlisted routes have the base OAuth requirement, not carte blanche to act.
+    hints = {"base": "read", "byAction": by_action}
+    if "app_status" in actions.get("gui", ()):
+        hints["whenProbingAppStatus"] = "computer"
+    if "cancel" in actions:
+        hints["cancel"] = "Cancelling your own cancellable read may only require read."
+    if any(action.startswith("collab.") for action in actions):
+        hints["collaboration"] = (
+            "OAuth is only the entry scope; room, work, and approval rules still apply."
+        )
+    return schemes, hints
+
+
 def tool_definitions(scopes=None, *, collaboration=False, authorization="fixed"):
+    if authorization == "fixed":
+        from hub.oauth import LEGACY_OAUTH_SCOPES
+
+        # Role capabilities (devices.read/projects.create) are never OAuth scopes
+        # of a fixed grant, including when producing a full discovery snapshot.
+        fixed_scopes = set(LEGACY_OAUTH_SCOPES)
+        scopes = fixed_scopes if scopes is None else fixed_scopes.intersection(scopes)
+        projections = {
+            scope: directory({"read", scope}, collaboration=collaboration)
+            for scope in LEGACY_OAUTH_SCOPES
+            if scope in scopes
+        }
+    elif authorization == "role":
+        from shared.role_contracts import ROLE_SCOPE
+    else:
+        raise ValueError("Unknown authorization mode")
+
     result = []
     for tool, actions in directory(scopes, collaboration=collaboration).items():
         if not actions:
             continue
+        if authorization == "fixed":
+            schemes, hints = _fixed_tool_auth(tool, actions, projections)
+            auth_meta = {"codepier/actionScopes": hints}
+        else:
+            schemes = [{"type": "oauth2", "scopes": [ROLE_SCOPE]}]
+            auth_meta = {"codepier/authorizationMode": "role"}
         item = {
             "name": tool,
             "description": u.description(tool, actions),
             "inputSchema": u.input_schema(tool, actions),
             "annotations": dict(u.ANNOTATIONS[tool]),
+            "securitySchemes": schemes,
             "_meta": {
-                "securitySchemes": [{"type": "oauth2", "scopes": ["read"]}],
+                "securitySchemes": schemes,
                 "codepier/inputSchemaVersion": "unified-v1",
+                **auth_meta,
             },
         }
         if any(action in actions for action in ("source_check", "import")):
             item["_meta"]["openai/fileParams"] = ["file"]
             item["annotations"]["openWorldHint"] = True
-        if authorization == "role":
-            from shared.role_contracts import ROLE_SCOPE
-
-            schemes = [{"type": "oauth2", "scopes": [ROLE_SCOPE]}]
-            item["securitySchemes"] = schemes
-            item["_meta"]["securitySchemes"] = schemes
-            item["_meta"]["codepier/authorizationMode"] = "role"
         result.append(item)
     return result
 

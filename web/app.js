@@ -3579,13 +3579,33 @@ function toolCatalogHTML(tools) {
       .join("")}</div>`,
   );
 }
-function permissionsHTML(
-  projects,
-  scopes = ["read", "write", "execute", "computer"],
-  defaults = {},
-) {
+const scopeLabels = {
+  read: "读取项目与文件",
+  write: "编辑文件、恢复备份和建立检查点",
+  execute: "运行和停止命令",
+  computer: "读取屏幕和操作桌面应用",
+};
+function permissionsHTML(projects, scopes = Object.keys(scopeLabels), defaults = {}) {
+  const oauth = defaults.oauth;
+  const rows = (oauth ? Object.keys(scopeLabels) : scopes).map((scope) => {
+    const allowed = scopes.includes(scope);
+    const checked =
+      (scope === "read" && allowed) ||
+      (!oauth && defaults.developer_scopes && ["write", "execute"].includes(scope));
+    const disabled = scope === "read" || !allowed;
+    const state = oauth?.requested.includes(scope) ? "客户端已申请" : "客户端未申请";
+    const limit = allowed
+      ? scope === "read"
+        ? " · 必选"
+        : ""
+      : oauth?.selectable.includes(scope)
+        ? " · 访问配置不允许"
+        : " · 此次不可授予，请从客户端补授权";
+    return `<label class="check"><input type="checkbox" name="scope" value="${esc(scope)}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}><span>${esc(scopeLabels[scope])}${oauth ? `<small>
+${state}${limit}</small>` : ""}</span></label>`;
+  });
   return (
-    `<div class="field"><label>工具权限</label><div class="check-list">${scopes.map((scope) => `<label class="check"><input type="checkbox" name="scope" value="${esc(scope)}" ${scope === "read" ? "checked disabled" : defaults.developer_scopes && ["write", "execute"].includes(scope) ? "checked" : ""}>${{ read: "读取项目与文件", write: "编辑文件、恢复备份和建立检查点", execute: "运行和停止命令", computer: "读取屏幕和操作桌面应用" }[scope]}</label>`).join("")}</div></div>` +
+    `<div class="field"><label>工具权限</label><div class="check-list${oauth ? " oauth-scope-list" : ""}">${rows.join("")}</div></div>` +
     CodePierAccess.projectFields(
       projects,
       defaults.all_projects === true,
@@ -3657,14 +3677,6 @@ async function consentModal(id) {
     if (!current() || intent !== (S.modalIntent || 0)) return;
     const roleScope = "codepier.role_access";
     const roleOnly = r.scopes.length === 1 && r.scopes.includes(roleScope);
-    const devScopes = ["read", "write", "execute"].filter((scope) =>
-      r.scopes.includes(scope),
-    );
-    const devLabel = devScopes.includes("execute")
-      ? devScopes.includes("write")
-        ? "允许读写和运行"
-        : "允许读取和运行"
-      : "允许读写";
     const choiceKey = [
       "codepier-oauth-choice",
       sessionOwner(login),
@@ -3678,26 +3690,28 @@ async function consentModal(id) {
       remembered = JSON.parse(localStorage.getItem(choiceKey)) || {};
     } catch {}
     const defaults = {
-      // Only this browser's explicit per-client choice is remembered; retired
-      // server-side defaults never preselect a wider grant.
-      all_projects: remembered.all_projects === true,
+      // Remember project choices and duration, not tool permissions. Each
+      // new OAuth grant starts with read only, regardless of prior approvals.
+      all_projects: false,
       selected_projects: Array.isArray(remembered.projects)
         ? remembered.projects
         : S.projects.map((p) => p.id),
-      developer_scopes: false,
+      oauth: {
+        requested: r.scopes,
+        selectable: r.selectable_scopes || r.scopes,
+      },
     };
     const dialog = modal(
       esc(r.client_name) + " 想访问你的项目",
-      `<p id="oauth-summary" role="status"></p>
-       <details class="form-advanced" id="oauth-options" ${roleOnly ? "open" : ""}><summary>调整期限、项目或权限</summary>
+      `<p class="form-note">连接回调站点：${esc(new URL(r.redirect_uri).origin)}。已有连接的权限不会改变。</p>
+       <p id="oauth-summary" role="status"></p>
+       <details class="form-advanced" id="oauth-options" open><summary>调整期限、项目或权限</summary>
         <div class="field"><label for="oauth-days">期限</label><select id="oauth-days"><option value="30">30 天</option><option value="7">7 天</option><option value="90">90 天</option><option value="365">365 天</option><option value="unlimited">无限期</option></select></div>
         ${CodePierProfiles.selectorHTML(profiles)}<div data-profile-permissions></div>
         <details><summary>客户端信息</summary><dl class="kv"><dt>客户端</dt><dd><code>${esc(r.client_id)}</code></dd><dt>回调地址</dt><dd>${esc(r.redirect_uri)}</dd><dt>资源</dt><dd>${esc(r.resource)}</dd></dl></details>
        </details>`,
       `<button class="btn ghost" id="deny-consent">拒绝</button>
-       <button class="btn ${devScopes.length > 1 ? "" : "primary"}" id="allow-read">只允许读取</button>
-       ${devScopes.length > 1 ? `<button class="btn primary" id="allow-dev">${devLabel}</button>` : ""}
-       <button class="btn primary" id="allow-consent" hidden>允许所选范围</button>`,
+       <button class="btn primary" id="allow-consent">允许所选权限</button>`,
       false,
       false,
     );
@@ -3709,29 +3723,15 @@ async function consentModal(id) {
       defaults,
     );
     const select = $("#access-profile-selector", dialog),
-      options = $("#oauth-options", dialog),
       days = $("#oauth-days", dialog),
       summary = $("#oauth-summary", dialog),
       deny = $("#deny-consent", dialog),
-      read = $("#allow-read", dialog),
-      dev = $("#allow-dev", dialog),
-      custom = $("#allow-consent", dialog);
-    // Remember finite durations and project choices. Desktop and role consent
-    // always require a new explicit selection.
+      approve = $("#allow-consent", dialog);
     if (["7", "30", "90", "365"].includes(remembered.days))
       days.value = remembered.days;
-    const priorScopes = Array.isArray(remembered.scopes)
-      ? remembered.scopes
-      : [];
-    if (priorScopes.length) {
-      for (const input of $$('[name="scope"]:not(:disabled)', dialog))
-        input.checked =
-          input.value !== "computer" && priorScopes.includes(input.value);
-      if (dev && priorScopes.every((scope) => scope === "read")) {
-        dev.classList.remove("primary");
-        read.classList.add("primary");
-      }
-    }
+    const checkedScopes = () =>
+      $$('input[name="scope"]:checked', dialog).map((input) => input.value);
+    const extraScopes = (scopes) => scopes.filter((scope) => !r.scopes.includes(scope));
     const sync = () => {
       const profile = profiles.find((item) => item.id === select.value);
       const { all_projects, projects } = CodePierAccess.selection(dialog);
@@ -3741,29 +3741,26 @@ async function consentModal(id) {
           : all_projects
             ? "全部现有及未来项目"
             : `${projects.length} 个项目`;
-      summary.textContent = `${days.selectedOptions[0].textContent} · ${range}。可随时在“连接”撤销。`;
-      const isCustom = roleOnly || !!profile;
-      read.hidden = isCustom || !r.scopes.includes("read");
-      if (dev) dev.hidden = isCustom;
-      custom.hidden = !isCustom && !options.open;
-      custom.disabled = roleOnly && !profile;
+      const extra = extraScopes(checkedScopes());
+      const extraNote = extra.length
+        ? `批准后还会授予本次客户端未申请的权限：${extra.map((s) => scopeLabels[s]).join("、")}。`
+        : "";
+      summary.textContent = `${days.selectedOptions[0].textContent} · ${range}。可随时在“连接”撤销。${extraNote}`;
+      approve.textContent = extra.length ? "允许所选权限（含额外权限）" : "允许所选权限";
+      approve.disabled = roleOnly && !profile;
     };
     dialog.addEventListener("change", sync);
-    options.addEventListener("toggle", sync);
     sync();
     let submitting = false;
-    const decide = (button, allow, preset) => {
+    const decide = (button, allow) => {
       if (submitting || !current() || !dialog.isConnected) return;
       return busy(button, async () => {
         submitting = true;
         try {
-          const scopes =
-            preset ||
-            $$('input[name="scope"]:checked', dialog).map(
-              (input) => input.value,
-            );
+          const scopes = allow ? checkedScopes() : [];
           const selection = CodePierAccess.selection(dialog);
           const choice = allow ? profileBinding() : {};
+          const confirmed = extraScopes(scopes);
           const out = await post(
             `/api/oauth/requests/${encodeURIComponent(id)}/decide`,
             {
@@ -3775,6 +3772,7 @@ async function consentModal(id) {
                   }
                 : {}),
               scopes,
+              ...(confirmed.length ? { confirmed_extra_scopes: confirmed } : {}),
               ...selection,
               ...choice,
             },
@@ -3785,9 +3783,8 @@ async function consentModal(id) {
               localStorage.setItem(
                 choiceKey,
                 JSON.stringify({
-                  ...selection,
+                  projects: selection.projects,
                   days: days.value,
-                  scopes: scopes.filter((scope) => scope !== "computer"),
                 }),
               );
             } catch {}
@@ -3799,9 +3796,7 @@ async function consentModal(id) {
       });
     };
     deny.onclick = () => decide(deny, false);
-    read.onclick = () => decide(read, true, ["read"]);
-    if (dev) dev.onclick = () => decide(dev, true, devScopes);
-    custom.onclick = () => decide(custom, true);
+    approve.onclick = () => decide(approve, true);
   } catch (e) {
     if (!current()) return;
     toast(e.message, true);

@@ -14,15 +14,22 @@ from tests.test_audit_api import api as api
 LEGACY_SCOPES = ["read", "write", "execute", "computer"]
 
 
-def authorize(client, scopes):
+def register(client, supported=None):
     registration = client.post("/oauth/register", json={
         "redirect_uris": ["http://localhost:12345/callback"],
+        **({"scope": " ".join(supported)} if supported is not None else {}),
     })
     assert registration.status_code == 201, registration.text
+    return registration.json()
+
+
+def authorize(client, scopes, registration=None):
+    if registration is None:
+        registration = register(client)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(b"v" * 64).digest()).rstrip(b"=").decode()
     return client.get("/oauth/authorize", params={
         "response_type": "code",
-        "client_id": registration.json()["client_id"],
+        "client_id": registration["client_id"],
         "redirect_uri": "http://localhost:12345/callback",
         **({"scope": " ".join(scopes)} if scopes is not None else {}),
         "code_challenge": challenge,
@@ -162,7 +169,7 @@ def test_explicit_read_request_cannot_expand_at_consent(api):
     response = authorize(client, ["read"])
     request_id = parse_qs(urlsplit(response.headers["location"]).query)["authorize"][0]
     details = client.get(f"/api/oauth/requests/{request_id}").json()
-    assert details["scopes"] == ["read"]
+    assert details["scopes"] == details["selectable_scopes"] == ["read"]
     rejected = client.post(f"/api/oauth/requests/{request_id}/decide", json={
         "allow": True, "scopes": ["read", "execute"], "projects": ["project"],
     })
@@ -190,3 +197,168 @@ def test_omitted_scope_deny_is_one_use_and_creates_no_authority(api):
     assert replay.status_code == 410
     assert app.state.store.one("SELECT count(*) AS n FROM grants WHERE client_id=?", (details["client_id"],))["n"] == 0
     assert app.state.store.one("SELECT count(*) AS n FROM oauth_codes")["n"] == 0
+
+
+
+def consent_request(client, scopes, registration):
+    response = authorize(client, scopes, registration)
+    assert response.status_code == 303, response.text
+    request_id = parse_qs(urlsplit(response.headers["location"]).query)["authorize"][0]
+    return f"/api/oauth/requests/{request_id}"
+
+
+def code_form(decision, registration):
+    assert decision.status_code == 200, decision.text
+    code = parse_qs(urlsplit(decision.json()["redirect"]).query)["code"][0]
+    return {
+        "grant_type": "authorization_code", "code": code,
+        "client_id": registration["client_id"], "redirect_uri": "http://localhost:12345/callback",
+        "code_verifier": "v" * 64,
+    }
+
+
+def test_resource_owner_grants_explicit_choices_with_registered_scope_support(api):
+    from tests.test_access_profiles import call
+
+    app, client, _ = api
+    registration = register(client, LEGACY_SCOPES)
+    assert set(registration["scope"].split()) == set(LEGACY_SCOPES)
+
+    existing_endpoint = consent_request(client, ["read"], registration)
+    old_decision = client.post(existing_endpoint + "/decide", json={
+        "allow": True, "scopes": ["read"], "projects": ["project"],
+    })
+    old_tokens = client.post("/oauth/token", data=code_form(old_decision, registration))
+    assert old_tokens.status_code == 200 and old_tokens.json()["scope"] == "read"
+
+    endpoint = consent_request(client, ["read"], registration)
+    choice = {"allow": True, "scopes": ["read", "write", "execute"], "projects": ["project"]}
+    counts = {
+        table: app.state.store.one(f"SELECT count(*) AS n FROM {table}")["n"]
+        for table in ("grants", "oauth_codes", "tokens")
+    }
+    unreviewed = client.post(endpoint + "/decide", json={
+        **choice, "confirmed_extra_scopes": ["write", "execute"],
+    })
+    assert unreviewed.status_code == 409
+    assert unreviewed.json()["error"]["code"] == "CONSENT_REVIEW_REQUIRED"
+    reviewed = client.get(endpoint).json()
+    assert reviewed["scopes"] == ["read"]
+    assert set(reviewed["selectable_scopes"]) == set(LEGACY_SCOPES)
+    for mismatch in (None, ["write"], ["write", "execute", "computer"]):
+        response = client.post(endpoint + "/decide", json={
+            **choice, "confirmed_extra_scopes": mismatch,
+        })
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "EXTRA_SCOPE_CONFIRMATION_REQUIRED"
+    assert {
+        table: app.state.store.one(f"SELECT count(*) AS n FROM {table}")["n"]
+        for table in counts
+    } == counts
+
+    decision = client.post(endpoint + "/decide", json={
+        **choice, "confirmed_extra_scopes": ["write", "execute"],
+    })
+    form = code_form(decision, registration)
+    assert client.post("/oauth/token", data={**form, "scope": "read write"}).json()["error"] == "invalid_scope"
+    new_tokens = client.post("/oauth/token", data=form)
+    assert new_tokens.status_code == 200, new_tokens.text
+    assert set(new_tokens.json()["scope"].split()) == set(choice["scopes"])
+    assert client.post("/oauth/token", data=form).json()["error"] == "invalid_grant"
+    for tokens, expected in [(old_tokens, {"read"}), (new_tokens, set(choice["scopes"]))]:
+        result = call(client, tokens.json()["access_token"], "get_access_context", {}).json()["result"]
+        actual = result["structuredContent"]
+        assert set(actual["scopes"]) == expected
+        assert [project["id"] for project in actual["projects"]] == ["project"]
+
+
+def test_owner_scopes_cannot_go_beyond_registered_client_or_profile(api):
+    _, client, _ = api
+    registration = register(client, ["read", "write"])
+    assert authorize(client, ["read", "execute"], registration).json()["error"]["code"] == "INVALID_SCOPE"
+    endpoint = consent_request(client, ["read"], registration)
+    assert client.get(endpoint).json()["selectable_scopes"] == ["read", "write"]
+    not_supported = client.post(endpoint + "/decide", json={
+        "allow": True, "scopes": ["read", "execute"], "projects": ["project"],
+        "confirmed_extra_scopes": ["execute"],
+    })
+    assert not_supported.status_code == 400
+    assert not_supported.json()["error"]["code"] == "INVALID_SCOPE"
+
+    from tests.test_access_profiles import create
+
+    profile = create(client, label="read only")
+    choice = {"allow": True, "scopes": ["read", "write"], "projects": ["project"],
+              "confirmed_extra_scopes": ["write"]}
+    above_profile = client.post(endpoint + "/decide", json={
+        **choice, "profile_id": profile["id"], "profile_version": profile["version"],
+    })
+    assert above_profile.status_code == 403
+    assert above_profile.json()["error"]["code"] == "PROFILE_SCOPE_EXCEEDED"
+    missing_project = client.post(endpoint + "/decide", json={**choice, "projects": ["unknown"]})
+    assert missing_project.status_code == 400
+    assert missing_project.json()["error"]["code"] == "INVALID_PROJECT"
+    assert client.post(endpoint + "/decide", json=choice).status_code == 200
+
+
+def test_space_admin_without_ownership_keeps_client_request_ceiling(api):
+    app, client, _ = api
+    registration = register(client, LEGACY_SCOPES)
+    endpoint = consent_request(client, ["read"], registration)
+    assert set(client.get(endpoint).json()["selectable_scopes"]) == set(LEGACY_SCOPES)
+    app.state.store.execute("UPDATE memberships SET level='admin' WHERE user_id='owner' AND space_id='legacy'")
+    response = client.post(endpoint + "/decide", json={
+        "allow": True, "scopes": ["read", "write"], "projects": ["project"],
+        "confirmed_extra_scopes": ["write"],
+    })
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "INVALID_SCOPE"
+    assert client.get(endpoint).json()["selectable_scopes"] == ["read"]
+
+
+def test_unregistered_scope_support_uses_real_act_step_up_and_leaves_old_token_read_only(api):
+    from tests.test_audit_api import rpc
+
+    app, client, _ = api
+    registration = register(client)
+    initial = consent_request(client, ["read"], registration)
+    details = client.get(initial).json()
+    assert details["scopes"] == details["selectable_scopes"] == ["read"]
+    initial_decision = client.post(initial + "/decide", json={
+        "allow": True, "scopes": ["read"], "projects": ["project"],
+    })
+    old = client.post("/oauth/token", data=code_form(initial_decision, registration)).json()
+    assert old["scope"] == "read"
+    requested_edit = {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "act", "arguments": {
+                "action": "edit", "project": "fixture", "path": "consent-test.txt",
+                "content": "isolated fixture", "expected_sha256": "new",
+                "idempotency_key": "test-act-oauth-stepup",
+            }
+        },
+    }
+    before = rpc(client, old["access_token"], requested_edit).json()["result"]
+    assert before["isError"]
+    assert json.loads(before["content"][0]["text"])["error"]["code"] == "INSUFFICIENT_SCOPE"
+    challenge = before["_meta"]["mcp/www_authenticate"][0]
+    required = re.search(r'scope="([^"]+)"', challenge).group(1).split()
+    assert set(required) == {"read", "write"}
+
+    step_up = consent_request(client, required, registration)
+    assert set(client.get(step_up).json()["selectable_scopes"]) == set(required)
+    approved = client.post(step_up + "/decide", json={
+        "allow": True, "scopes": ["read", "write"], "projects": ["project"],
+    })
+    upgraded = client.post("/oauth/token", data=code_form(approved, registration)).json()
+    assert upgraded["scope"] == "read write"
+    assert upgraded["access_token"] != old["access_token"]
+    again = rpc(client, old["access_token"], requested_edit).json()["result"]
+    assert json.loads(again["content"][0]["text"])["error"]["code"] == "INSUFFICIENT_SCOPE"
+    viewed = rpc(client, upgraded["access_token"], {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/list",
+    }).json()["result"]
+    act = next(tool for tool in viewed["tools"] if tool["name"] == "act")
+    assert {"type": "oauth2", "scopes": ["read", "write"]} in act["securitySchemes"]
+    assert all("execute" not in scheme["scopes"] for scheme in act["securitySchemes"])
+    assert app.state.store.one("SELECT count(*) AS n FROM operations")["n"] == 0
