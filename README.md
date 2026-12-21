@@ -2,7 +2,7 @@
 
 **让 AI 在你的真实开发环境中工作。**
 
-[![Version](https://img.shields.io/badge/version-1.34.18-2563eb)](RELEASE.json)
+[![Version](https://img.shields.io/badge/version-1.34.19-2563eb)](RELEASE.json)
 [![License](https://img.shields.io/badge/license-MIT-16a34a)](LICENSE)
 
 CodePier 是一个自托管的 AI 开发与远程运维工作台。将 ChatGPT 等 MCP 客户端、Pi / Codex / Claude Code 原生会话、开发电脑、VPS 和团队协作接入同一个面板，在明确授权的范围内读取项目、修改代码、运行测试、交付任务并核对结果。
@@ -137,10 +137,11 @@ https://你的域名/mcp
 
 ## 最近版本
 
-当前 `main` 源码版本为 **v1.34.18**（2026-12-21）。
+当前 `main` 源码版本为 **v1.34.19**（2026-12-21）。
 
 | 版本 | 变化 |
 | --- | --- |
+| **1.34.19** | 空间所有者能在固定 OAuth 授权页勾选客户端未申请的权限，批准后按实际选择发放新凭据。 |
 | **1.34.18** | 补充固定/角色权限组合的回归，以及 MCP 可靠性诊断和验收文档；不新增运行功能。 |
 | **1.34.17** | 固定 OAuth 展示权限选择，MCP 按动作声明权限；改进长任务等待、回执和知识续建。 |
 | **1.34.16** | NAS 工作树扫描超时时保留分支与提交，将改动数标为未知。 |
@@ -202,9 +203,9 @@ https://你的域名/mcp
 
 ## 版本与许可
 
-当前仓库的 `RELEASE.json` 标记为 **1.34.18 / prepared / source-and-image**，其中 `published` 和 `deployed` 均为 `false`。可下载的正式版本以 [Releases](https://github.com/cyeinfpro/codepier/releases/latest) 为准，实际部署版本以对应 Hub / Agent 的运行状态为准。
+当前仓库的 `RELEASE.json` 标记为 **1.34.19 / prepared / source-and-image**，其中 `published` 和 `deployed` 均为 `false`。可下载的正式版本以 [Releases](https://github.com/cyeinfpro/codepier/releases/latest) 为准，实际部署版本以对应 Hub / Agent 的运行状态为准。
 
-- **Version:** 1.34.18
+- **Version:** 1.34.19
 - **License:** [MIT](LICENSE)
 
 第三方依赖保留各自许可证，见 `web/vendor/` 与 [MCP Apps 声明](web/mcp-apps/THIRD_PARTY_NOTICES.txt)。

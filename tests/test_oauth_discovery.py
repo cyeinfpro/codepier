@@ -164,17 +164,18 @@ def test_omitted_scope_offers_choices_but_grants_only_confirmed_read(api):
     assert json.loads(grant["scopes"]) == ["read"]
 
 
-def test_explicit_read_request_cannot_expand_at_consent(api):
+def test_explicit_read_request_does_not_grant_unconfirmed_permissions(api):
     app, client, _ = api
     response = authorize(client, ["read"])
     request_id = parse_qs(urlsplit(response.headers["location"]).query)["authorize"][0]
     details = client.get(f"/api/oauth/requests/{request_id}").json()
-    assert details["scopes"] == details["selectable_scopes"] == ["read"]
+    assert details["scopes"] == ["read"]
+    assert set(details["selectable_scopes"]) == set(LEGACY_SCOPES)
     rejected = client.post(f"/api/oauth/requests/{request_id}/decide", json={
         "allow": True, "scopes": ["read", "execute"], "projects": ["project"],
     })
     assert rejected.status_code == 400
-    assert rejected.json()["error"]["code"] == "INVALID_SCOPE"
+    assert rejected.json()["error"]["code"] == "EXTRA_SCOPE_CONFIRMATION_REQUIRED"
     assert app.state.store.one("SELECT count(*) AS n FROM grants WHERE client_id=?", (details["client_id"],))["n"] == 0
     assert app.state.store.one("SELECT count(*) AS n FROM oauth_codes")["n"] == 0
     # A rejected expansion neither consumes nor silently widens the original request.
@@ -217,12 +218,18 @@ def code_form(decision, registration):
     }
 
 
-def test_resource_owner_grants_explicit_choices_with_registered_scope_support(api):
+@pytest.mark.parametrize("registered", [None, ["read"], LEGACY_SCOPES], ids=[
+    "no-scope-metadata", "read-only-metadata", "full-metadata",
+])
+def test_resource_owner_grants_explicit_choices_independent_of_client_scope_metadata(api, registered):
     from tests.test_access_profiles import call
 
     app, client, _ = api
-    registration = register(client, LEGACY_SCOPES)
-    assert set(registration["scope"].split()) == set(LEGACY_SCOPES)
+    registration = register(client, registered)
+    if registered is None:
+        assert "scope" not in registration
+    else:
+        assert set(registration["scope"].split()) == set(registered)
 
     existing_endpoint = consent_request(client, ["read"], registration)
     old_decision = client.post(existing_endpoint + "/decide", json={
@@ -272,18 +279,19 @@ def test_resource_owner_grants_explicit_choices_with_registered_scope_support(ap
         assert [project["id"] for project in actual["projects"]] == ["project"]
 
 
-def test_owner_scopes_cannot_go_beyond_registered_client_or_profile(api):
+def test_narrow_registration_still_limits_the_client_request(api):
     _, client, _ = api
     registration = register(client, ["read", "write"])
-    assert authorize(client, ["read", "execute"], registration).json()["error"]["code"] == "INVALID_SCOPE"
+    response = authorize(client, ["read", "execute"], registration)
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "INVALID_SCOPE"
+
+
+def test_owner_cannot_go_beyond_selected_profile_or_project(api):
+    _, client, _ = api
+    registration = register(client)
     endpoint = consent_request(client, ["read"], registration)
-    assert client.get(endpoint).json()["selectable_scopes"] == ["read", "write"]
-    not_supported = client.post(endpoint + "/decide", json={
-        "allow": True, "scopes": ["read", "execute"], "projects": ["project"],
-        "confirmed_extra_scopes": ["execute"],
-    })
-    assert not_supported.status_code == 400
-    assert not_supported.json()["error"]["code"] == "INVALID_SCOPE"
+    assert set(client.get(endpoint).json()["selectable_scopes"]) == set(LEGACY_SCOPES)
 
     from tests.test_access_profiles import create
 
@@ -301,12 +309,15 @@ def test_owner_scopes_cannot_go_beyond_registered_client_or_profile(api):
     assert client.post(endpoint + "/decide", json=choice).status_code == 200
 
 
-def test_space_admin_without_ownership_keeps_client_request_ceiling(api):
+@pytest.mark.parametrize("level", ["admin", "member"])
+def test_other_space_members_cannot_add_scopes_after_owner_review(api, level):
     app, client, _ = api
     registration = register(client, LEGACY_SCOPES)
     endpoint = consent_request(client, ["read"], registration)
     assert set(client.get(endpoint).json()["selectable_scopes"]) == set(LEGACY_SCOPES)
-    app.state.store.execute("UPDATE memberships SET level='admin' WHERE user_id='owner' AND space_id='legacy'")
+    app.state.store.execute(
+        "UPDATE memberships SET level=? WHERE user_id='owner' AND space_id='legacy'", (level,),
+    )
     response = client.post(endpoint + "/decide", json={
         "allow": True, "scopes": ["read", "write"], "projects": ["project"],
         "confirmed_extra_scopes": ["write"],
@@ -316,6 +327,19 @@ def test_space_admin_without_ownership_keeps_client_request_ceiling(api):
     assert client.get(endpoint).json()["selectable_scopes"] == ["read"]
 
 
+def test_role_only_request_cannot_be_approved_as_fixed_scope(api):
+    _, client, _ = api
+    registration = register(client)
+    endpoint = consent_request(client, [ROLE_SCOPE], registration)
+    assert client.get(endpoint).json()["selectable_scopes"] == [ROLE_SCOPE]
+    response = client.post(endpoint + "/decide", json={
+        "allow": True, "scopes": ["read", "write"], "projects": ["project"],
+        "confirmed_extra_scopes": ["read", "write"],
+    })
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "INVALID_SCOPE"
+
+
 def test_unregistered_scope_support_uses_real_act_step_up_and_leaves_old_token_read_only(api):
     from tests.test_audit_api import rpc
 
@@ -323,7 +347,8 @@ def test_unregistered_scope_support_uses_real_act_step_up_and_leaves_old_token_r
     registration = register(client)
     initial = consent_request(client, ["read"], registration)
     details = client.get(initial).json()
-    assert details["scopes"] == details["selectable_scopes"] == ["read"]
+    assert details["scopes"] == ["read"]
+    assert set(details["selectable_scopes"]) == set(LEGACY_SCOPES)
     initial_decision = client.post(initial + "/decide", json={
         "allow": True, "scopes": ["read"], "projects": ["project"],
     })
@@ -346,7 +371,9 @@ def test_unregistered_scope_support_uses_real_act_step_up_and_leaves_old_token_r
     assert set(required) == {"read", "write"}
 
     step_up = consent_request(client, required, registration)
-    assert set(client.get(step_up).json()["selectable_scopes"]) == set(required)
+    details = client.get(step_up).json()
+    assert set(details["scopes"]) == set(required)
+    assert set(details["selectable_scopes"]) == set(LEGACY_SCOPES)
     approved = client.post(step_up + "/decide", json={
         "allow": True, "scopes": ["read", "write"], "projects": ["project"],
     })

@@ -175,13 +175,11 @@ def test_pairing_scope_choices_are_optional_and_reopen_safely(pairing_page, pair
             field = dialog.locator(f'[name="scope"][value="{scope}"]')
             expect(field).to_be_visible()
             expect(field).not_to_be_checked()
+            expect(field).to_be_enabled()
             if requested == "read":
-                expect(field).to_be_disabled()
-                expect(field.locator("..")).to_contain_text("客户端未申请")
-            else:
-                expect(field).to_be_enabled()
-                field.check()
-                expect(field).to_be_checked()
+                expect(field.locator("..")).to_contain_text("客户端未申请 · 可以勾选")
+            field.check()
+            expect(field).to_be_checked()
         assert page.evaluate("document.documentElement.scrollWidth<=innerWidth+1")
         dialog.locator("#deny-consent").click()
         page.wait_for_url(re.compile(r"^http://localhost:12345/callback\?"))
@@ -275,13 +273,14 @@ def test_uncertain_profile_update_retries_original_without_overwriting_concurren
 
 
 
-def test_owner_consents_to_registered_unrequested_scope_from_real_authorize_url(pairing_page, pairing_stack):
+def test_owner_selects_unrequested_scopes_without_client_metadata_from_real_authorize_url(pairing_page, pairing_stack):
     page, errors = pairing_page
     stack = pairing_stack
     callback = "http://localhost:12345/callback"
     registration = stack.must(stack.client.post("/oauth/register", json={
-        "redirect_uris": [callback], "scope": "read write execute computer",
+        "redirect_uris": [callback],
     }))
+    assert "scope" not in registration
     verifier = "v" * 64
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
     page.route(callback + "*", lambda route: route.fulfill(body="Synthetic OAuth callback"))
@@ -300,13 +299,19 @@ def test_owner_consents_to_registered_unrequested_scope_from_real_authorize_url(
         expect(field).not_to_be_checked()
         expect(field.locator("..")).to_contain_text("客户端未申请")
     modal.locator('[name="scope"][value="write"]').check()
+    modal.locator('[name="scope"][value="execute"]').check()
+    expect(modal.locator('[name="scope"][value="computer"]')).not_to_be_checked()
+    for project in modal.locator('[name="project"]').all():
+        project.set_checked(project.get_attribute("value") == stack.project["id"])
     expect(modal.locator("#allow-consent")).to_contain_text("含额外权限")
     with page.expect_response(lambda r: r.url.endswith("/decide")) as received:
         modal.locator("#allow-consent").click()
     result = received.value
     assert result.status == 200, result.text()
-    assert result.request.post_data_json["scopes"] == ["read", "write"]
-    assert result.request.post_data_json["confirmed_extra_scopes"] == ["write"]
+    assert result.request.post_data_json["scopes"] == ["read", "write", "execute"]
+    assert result.request.post_data_json["confirmed_extra_scopes"] == ["write", "execute"]
+    assert result.request.post_data_json["projects"] == [stack.project["id"]]
+    assert result.request.post_data_json["all_projects"] is False
     page.wait_for_url(callback + "?**")
     redirected = parse_qs(urlsplit(page.url).query)
     assert redirected["state"] == ["exact-browser-state"]
@@ -314,5 +319,10 @@ def test_owner_consents_to_registered_unrequested_scope_from_real_authorize_url(
         "grant_type": "authorization_code", "code": redirected["code"][0],
         "client_id": registration["client_id"], "redirect_uri": callback, "code_verifier": verifier,
     }))
-    assert tokens["scope"] == "read write"
+    selected = {"read", "write", "execute"}
+    assert set(tokens["scope"].split()) == selected
+    context = stack.rpc("tools/call", {"name": "get_access_context", "arguments": {}},
+                        token_value=tokens["access_token"]).json()["result"]["structuredContent"]
+    assert set(context["scopes"]) == selected
+    assert [project["id"] for project in context["projects"]] == [stack.project["id"]]
     assert not errors, errors

@@ -3599,16 +3599,17 @@ function permissionsHTML(
         defaults.developer_scopes &&
         ["write", "execute"].includes(scope));
     const disabled = scope === "read" || !allowed;
-    const state = oauth?.requested.includes(scope)
-      ? "客户端已申请"
-      : "客户端未申请";
+    const requested = oauth?.requested.includes(scope);
+    const state = requested ? "客户端已申请" : "客户端未申请";
     const limit = allowed
       ? scope === "read"
         ? " · 必选"
-        : ""
+        : oauth && !requested
+          ? " · 可以勾选"
+          : ""
       : oauth?.selectable.includes(scope)
         ? " · 访问配置不允许"
-        : " · 此次不可授予，请从客户端补授权";
+        : " · 当前身份不可授予";
     return `<label class="check"><input type="checkbox" name="scope" value="${esc(scope)}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}><span>${esc(scopeLabels[scope])}${
       oauth
         ? `<small>

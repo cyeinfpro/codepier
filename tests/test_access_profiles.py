@@ -212,15 +212,19 @@ def test_disable_between_consent_and_code_exchange_does_not_mint_tokens(api):
     assert app.state.store.one('SELECT count(*) AS n FROM tokens')['n'] == count
 
 
-def test_oauth_rejects_stale_overbroad_and_unrequested_profile_permissions(api):
+def test_oauth_rejects_stale_or_overbroad_profile_even_with_owner_confirmation(api):
     app, client, _ = api
     profile = create(client)
     _, identifier, _ = start_oauth(client, scopes='read write')
     endpoint = '/api/oauth/requests/' + identifier + '/decide'
     base = {'allow': True, 'scopes': ['read'], 'projects': ['project'],
             'profile_id': profile['id'], 'profile_version': profile['version']}
+    assert client.get(endpoint.removesuffix('/decide')).status_code == 200
     assert client.post(endpoint, json={**base, 'scopes': ['read', 'write']}).status_code == 403
-    assert client.post(endpoint, json={**base, 'scopes': ['read', 'computer']}).status_code == 400
+    rejected = client.post(endpoint, json={**base, 'scopes': ['read', 'computer'],
+                                         'confirmed_extra_scopes': ['computer']})
+    assert rejected.status_code == 403
+    assert rejected.json()['error']['code'] == 'PROFILE_SCOPE_EXCEEDED'
     assert client.post(endpoint, json={**base, 'projects': [], 'all_projects': True}).status_code == 403
     assert client.post(endpoint, json={**base, 'profile_version': 88}).status_code == 409
     assert app.state.store.one('SELECT used FROM oauth_requests WHERE id=?', (identifier,))['used'] == 0

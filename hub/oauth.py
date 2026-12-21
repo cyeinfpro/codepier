@@ -237,9 +237,8 @@ class OAuth:
 
     def get_request(self, id):
         row = self.store.one(
-            "SELECT r.*,c.name AS client_name,s.scopes AS registered_scopes "
+            "SELECT r.*,c.name AS client_name "
             "FROM oauth_requests r JOIN oauth_clients c ON c.id=r.client_id "
-            "LEFT JOIN oauth_client_scopes s ON s.client_id=c.id "
             "WHERE r.id=? AND r.used=0 AND r.expires>?",
             (id, time.time()),
         )
@@ -253,18 +252,18 @@ class OAuth:
 
     def selectable_scopes(self, row, principal):
         requested = set(json.loads(row["scopes"]))
-        registered = row["registered_scopes"]
-        # OAuth 2.0 (RFC 6749 §3.3) permits different scopes at the resource
-        # owner's direction. Only offer this to a Space owner and only where
-        # the client registered the supported scope set (RFC 7591 §2).
+        # RFC 6749 §3.3 permits the resource owner to choose the scope actually
+        # issued. DCR constrains what the client requests, not this decision.
+        # Only the current Space owner can add fixed capabilities; role consent
+        # and profile/project ceilings are checked separately.
         if (
-            requested != {ROLE_SCOPE}
-            and registered is not None
+            "read" in requested
+            and requested <= FIXED_SCOPES
             and principal.admin
             and iam.membership(self.store, principal.user_id, principal.space_id)["level"]
             == "owner"
         ):
-            return requested | (set(json.loads(registered)) & FIXED_SCOPES)
+            return FIXED_SCOPES
         return requested
 
     def bound_request(self, identifier, request, principal, *, select_space=False, row=None):
@@ -356,7 +355,7 @@ class OAuth:
             if mode != "fixed" or not set(scopes) <= self.selectable_scopes(row, principal):
                 raise DevError(
                     "INVALID_SCOPE",
-                    "当前连接不能授予所选的未申请权限，请从客户端发起补授权",
+                    "当前身份或授权模式不能授予客户端未申请的权限",
                 )
             if not reviewed:
                 raise DevError(
