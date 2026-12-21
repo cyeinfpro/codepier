@@ -3585,15 +3585,23 @@ const scopeLabels = {
   execute: "运行和停止命令",
   computer: "读取屏幕和操作桌面应用",
 };
-function permissionsHTML(projects, scopes = Object.keys(scopeLabels), defaults = {}) {
+function permissionsHTML(
+  projects,
+  scopes = Object.keys(scopeLabels),
+  defaults = {},
+) {
   const oauth = defaults.oauth;
   const rows = (oauth ? Object.keys(scopeLabels) : scopes).map((scope) => {
     const allowed = scopes.includes(scope);
     const checked =
       (scope === "read" && allowed) ||
-      (!oauth && defaults.developer_scopes && ["write", "execute"].includes(scope));
+      (!oauth &&
+        defaults.developer_scopes &&
+        ["write", "execute"].includes(scope));
     const disabled = scope === "read" || !allowed;
-    const state = oauth?.requested.includes(scope) ? "客户端已申请" : "客户端未申请";
+    const state = oauth?.requested.includes(scope)
+      ? "客户端已申请"
+      : "客户端未申请";
     const limit = allowed
       ? scope === "read"
         ? " · 必选"
@@ -3601,8 +3609,12 @@ function permissionsHTML(projects, scopes = Object.keys(scopeLabels), defaults =
       : oauth?.selectable.includes(scope)
         ? " · 访问配置不允许"
         : " · 此次不可授予，请从客户端补授权";
-    return `<label class="check"><input type="checkbox" name="scope" value="${esc(scope)}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}><span>${esc(scopeLabels[scope])}${oauth ? `<small>
-${state}${limit}</small>` : ""}</span></label>`;
+    return `<label class="check"><input type="checkbox" name="scope" value="${esc(scope)}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}><span>${esc(scopeLabels[scope])}${
+      oauth
+        ? `<small>
+${state}${limit}</small>`
+        : ""
+    }</span></label>`;
   });
   return (
     `<div class="field"><label>工具权限</label><div class="check-list${oauth ? " oauth-scope-list" : ""}">${rows.join("")}</div></div>` +
@@ -3731,7 +3743,8 @@ async function consentModal(id) {
       days.value = remembered.days;
     const checkedScopes = () =>
       $$('input[name="scope"]:checked', dialog).map((input) => input.value);
-    const extraScopes = (scopes) => scopes.filter((scope) => !r.scopes.includes(scope));
+    const extraScopes = (scopes) =>
+      scopes.filter((scope) => !r.scopes.includes(scope));
     const sync = () => {
       const profile = profiles.find((item) => item.id === select.value);
       const { all_projects, projects } = CodePierAccess.selection(dialog);
@@ -3746,7 +3759,9 @@ async function consentModal(id) {
         ? `批准后还会授予本次客户端未申请的权限：${extra.map((s) => scopeLabels[s]).join("、")}。`
         : "";
       summary.textContent = `${days.selectedOptions[0].textContent} · ${range}。可随时在“连接”撤销。${extraNote}`;
-      approve.textContent = extra.length ? "允许所选权限（含额外权限）" : "允许所选权限";
+      approve.textContent = extra.length
+        ? "允许所选权限（含额外权限）"
+        : "允许所选权限";
       approve.disabled = roleOnly && !profile;
     };
     dialog.addEventListener("change", sync);
@@ -3772,7 +3787,9 @@ async function consentModal(id) {
                   }
                 : {}),
               scopes,
-              ...(confirmed.length ? { confirmed_extra_scopes: confirmed } : {}),
+              ...(confirmed.length
+                ? { confirmed_extra_scopes: confirmed }
+                : {}),
               ...selection,
               ...choice,
             },

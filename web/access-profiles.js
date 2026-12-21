@@ -171,7 +171,9 @@ window.CodePierProfiles = (() => {
       fields = $("[data-profile-permissions]", dialog);
     const roleScope = "codepier.role_access",
       roleOnly = requested.length === 1 && requested[0] === roleScope;
-    const selectable = (defaults.oauth?.selectable || requested).filter((s) => allScopes.includes(s));
+    const selectable = (defaults.oauth?.selectable || requested).filter((s) =>
+      allScopes.includes(s),
+    );
     $$("option", select).forEach((option) => {
       const p = profiles.find((x) => x.id === option.value);
       if (p && roleOnly && (!p.role_id || !p.role?.enabled))
@@ -187,11 +189,7 @@ window.CodePierProfiles = (() => {
         fields.innerHTML =
           '<p class="form-note">请选择已启用并关联角色的 Profile。</p>';
       } else if (!profile) {
-        fields.innerHTML = permissionsHTML(
-          S.projects,
-          selectable,
-          defaults,
-        );
+        fields.innerHTML = permissionsHTML(S.projects, selectable, defaults);
       } else {
         const projects = S.projects.filter(
           (p) => profile.all_projects || profile.projects.includes(p.id),
