@@ -9,7 +9,7 @@
     "format:check": "prettier --check '../*.js' '!../collaboration-room.js' '!../vps-terminal.js' '../*.css' '!../vps-terminal.css' ../core/*.mjs *.mjs ../collaboration-room/*.mjs ../chat/*.js ../chat/styles/*.css ../collaboration-room/styles/*.css ../vps-terminal/*.mjs ../vps-terminal/styles.css"
   },
   "devDependencies": {
-    "@modelcontextprotocol/ext-apps": "2.0.4",
+    "@modelcontextprotocol/ext-apps": "2.2.0",
     "esbuild": "0.28.2",
     "prettier": "3.10.1"
   },
